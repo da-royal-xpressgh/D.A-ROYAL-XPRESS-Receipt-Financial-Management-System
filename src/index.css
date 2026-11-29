@@ -1,0 +1,86 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --color-charcoal-darkest: #0a0c10;
+    --color-charcoal-darker: #10141d;
+    --color-charcoal-card: #161b26;
+    --color-charcoal-border: #222938;
+    --color-gold-primary: #d4af37;
+    --color-gold-light: #f5cf58;
+    --color-gold-dark: #a88720;
+    --color-gold-muted: rgba(212, 175, 55, 0.15);
+  }
+
+  body {
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    background-color: #0c0f17;
+    color: #e2e8f0;
+  }
+
+  h1, h2, h3, .font-heading {
+    font-family: 'Space Grotesk', 'Plus Jakarta Sans', sans-serif;
+  }
+
+  .font-brand {
+    font-family: 'Cinzel', serif;
+  }
+}
+
+/* Custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #0f131c;
+}
+::-webkit-scrollbar-thumb {
+  background: #232b3c;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #d4af37;
+}
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 10mm;
+  }
+  html, body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  header, aside, nav, button, .no-print {
+    display: none !important;
+  }
+  body * {
+    visibility: hidden;
+  }
+  #darx-receipt-export-view,
+  #darx-receipt-export-view *,
+  #darx-receipt-print-area,
+  #darx-receipt-print-area * {
+    visibility: visible;
+  }
+  #darx-receipt-export-view,
+  #darx-receipt-print-area {
+    position: absolute !important;
+    left: 0 !important;
+    top: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+    overflow: visible !important;
+  }
+}

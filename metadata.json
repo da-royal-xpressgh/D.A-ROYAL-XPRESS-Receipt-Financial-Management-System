@@ -1,0 +1,6 @@
+{
+  "name": "D.A ROYAL XPRESS – Receipt & Financial Management System",
+  "description": "Enterprise multi-user, multi-currency receipt and financial management system for D.A ROYAL XPRESS.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

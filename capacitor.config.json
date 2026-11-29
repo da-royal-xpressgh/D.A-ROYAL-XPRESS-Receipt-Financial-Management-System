@@ -1,0 +1,25 @@
+{
+  "appId": "com.daroyalxpress.app",
+  "appName": "D.A ROYAL XPRESS",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "server": {
+    "url": "https://d-a-royal-xpress-technology-innovation-96646078177.europe-west2.run.app",
+    "cleartext": false,
+    "allowNavigation": [
+      "d-a-royal-xpress-technology-innovation-96646078177.europe-west2.run.app"
+    ]
+  },
+  "android": {
+    "allowMixedContent": true,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  },
+  "plugins": {
+    "SplashScreen": {
+      "launchShowDuration": 1500,
+      "backgroundColor": "#0a0d14",
+      "showSpinner": false
+    }
+  }
+}

@@ -1,0 +1,69 @@
+{
+  "name": "react-example",
+  "private": true,
+  "version": "1.0.0",
+  "description": "D.A ROYAL XPRESS Enterprise Receipt & Financial Management System",
+  "author": "Amponsah Dennis, MIT <amponsahd9@gmail.com>",
+  "type": "module",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev": "tsx server.ts",
+    "build": "vite build",
+    "start": "tsx server.ts",
+    "preview": "vite preview",
+    "clean": "rm -rf dist server.js",
+    "lint": "tsc --noEmit",
+    "electron:dev": "cross-env NODE_ENV=development electron electron/main.cjs",
+    "package:win": "vite build && electron-packager . \"D.A ROYAL XPRESS\" --platform=win32 --arch=x64 --out=dist-desktop --overwrite --icon=public/icons/icon-512x512.png",
+    "package:android": "vite build && npx cap sync android && cd android && ./gradlew assembleDebug",
+    "build:installer": "makensis installer.nsi"
+  },
+  "build": {
+    "appId": "com.daroyalxpress.app",
+    "productName": "D.A ROYAL XPRESS",
+    "electronVersion": "28.2.0",
+    "directories": {
+      "output": "public/downloads"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": "nsis",
+      "artifactName": "DA-Royal-Xpress-Setup.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "D.A ROYAL XPRESS",
+      "artifactName": "DA-Royal-Xpress-Setup.exe"
+    }
+  },
+  "dependencies": {
+    "@google/genai": "^2.4.0",
+    "express": "^4.21.2",
+    "html-to-image": "^1.11.13",
+    "html2canvas": "^1.4.1",
+    "jspdf": "^4.2.1",
+    "lucide-react": "^0.546.0",
+    "react": "^19.0.1",
+    "react-dom": "^19.0.1",
+    "tsx": "^4.21.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.3",
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.1.1",
+    "tailwindcss": "^4.3.3",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.0",
+    "vite-plugin-pwa": "^2.0.0"
+  }
+}
