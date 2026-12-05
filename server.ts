@@ -1,4 +1,5 @@
 import express, { Request, Response } from 'express';
+import http from 'http';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -1066,6 +1067,7 @@ function addAuditLog(
 
 async function startServer() {
   const app = express();
+  const httpServer = http.createServer(app);
 
   // Middleware
   app.use(express.json({ limit: '50mb' }));
@@ -2968,7 +2970,11 @@ ${JSON.stringify(recentTransactions, null, 2)}
     console.log('Mounting Vite dev server middleware on Express...');
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        ws: { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -2991,7 +2997,7 @@ ${JSON.stringify(recentTransactions, null, 2)}
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`D.A ROYAL XPRESS server running on port ${PORT}`);
     console.log(`Official website: ${INITIAL_COMPANY_SETTINGS.website}`);
   });
