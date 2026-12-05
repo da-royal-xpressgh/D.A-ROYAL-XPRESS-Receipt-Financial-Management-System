@@ -1,18 +1,10 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
-import {defineConfig} from 'vite';
-import {VitePWA} from 'vite-plugin-pwa';
+import {defineConfig, type Plugin} from 'vite';
+import {VitePWA, type ManifestOptions} from 'vite-plugin-pwa';
 
-export default defineConfig(() => {
-  return {
-    plugins: [
-      react(),
-      tailwindcss(),
-      VitePWA({
-        registerType: 'autoUpdate',
-        manifestFilename: 'manifest.json',
-        manifest: {
+const pwaManifest: Partial<ManifestOptions> = {
           id: '/',
           name: 'D.A ROYAL XPRESS – Enterprise Receipt & Financial Management System',
           short_name: 'D.A ROYAL',
@@ -124,7 +116,40 @@ export default defineConfig(() => {
               label: 'D.A ROYAL XPRESS Mobile Receipt & Operations View',
             },
           ],
-        },
+};
+
+function devManifestPlugin(): Plugin {
+  return {
+    name: 'darx-dev-manifest',
+    apply: 'serve',
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        if (req.url === '/manifest.json') {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+          res.end(JSON.stringify(pwaManifest));
+          return;
+        }
+        next();
+      });
+    },
+    transformIndexHtml(html) {
+      if (html.includes('rel="manifest"')) return html;
+      return html.replace('</head>', '    <link rel="manifest" href="/manifest.json" />\n  </head>');
+    },
+  };
+}
+
+export default defineConfig(() => {
+  return {
+    plugins: [
+      react(),
+      tailwindcss(),
+      devManifestPlugin(),
+      VitePWA({
+        registerType: 'autoUpdate',
+        manifestFilename: 'manifest.json',
+        manifest: pwaManifest,
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
@@ -170,9 +195,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
-          navigateFallback: 'index.html',
+          enabled: false,
         },
       }),
     ],

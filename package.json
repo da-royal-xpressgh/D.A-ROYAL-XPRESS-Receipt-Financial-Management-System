@@ -16,7 +16,8 @@
     "electron:dev": "cross-env NODE_ENV=development electron electron/main.cjs",
     "package:win": "vite build && electron-packager . \"D.A ROYAL XPRESS\" --platform=win32 --arch=x64 --out=dist-desktop --overwrite --icon=public/icons/icon-512x512.png",
     "package:android": "vite build && npx cap sync android && cd android && ./gradlew assembleDebug",
-    "build:installer": "makensis installer.nsi"
+    "build:installer": "makensis installer.nsi",
+    "migrate:supabase": "tsx scripts/migrate_to_supabase.ts"
   },
   "build": {
     "appId": "com.daroyalxpress.app",
@@ -45,11 +46,14 @@
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
+    "@supabase/supabase-js": "^2.120.0",
+    "@types/pg": "^8.23.1",
     "express": "^4.21.2",
     "html-to-image": "^1.11.13",
     "html2canvas": "^1.4.1",
     "jspdf": "^4.2.1",
     "lucide-react": "^0.546.0",
+    "pg": "^8.23.1",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "tsx": "^4.21.0"

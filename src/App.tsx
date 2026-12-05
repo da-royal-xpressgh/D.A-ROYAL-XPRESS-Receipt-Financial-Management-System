@@ -11,6 +11,12 @@ import {
   DeliveryLog,
 } from './types';
 import { api, setActiveUserSession, getActiveUserSession, clearUserSession } from './services/api';
+import {
+  initSupabaseClient,
+  signInWithSupabasePassword,
+  sendSupabasePasswordReset,
+  signOutSupabase,
+} from './lib/supabase';
 import { OFFICIAL_COMPANY_INFO } from './constants/company';
 import { BrandLogo } from './components/BrandLogo';
 import { Dashboard } from './components/Dashboard';
@@ -124,6 +130,12 @@ export default function App() {
   const [isPWAInstallOpen, setIsPWAInstallOpen] = useState(false);
   const [isAIAssistantFloatingOpen, setIsAIAssistantFloatingOpen] = useState(false);
   const [isAIAssistantExpanded, setIsAIAssistantExpanded] = useState(false);
+  const [supabaseAuthEnabled, setSupabaseAuthEnabled] = useState(false);
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [authFormError, setAuthFormError] = useState<string | null>(null);
+  const [authFormSuccess, setAuthFormSuccess] = useState<string | null>(null);
+  const [isAuthenticating, setIsAuthenticating] = useState(false);
 
   const { isInstallable, isStandalone, install } = usePWAInstall();
 
@@ -159,8 +171,30 @@ export default function App() {
   // Fetch all system data
   const loadSystemData = async () => {
     try {
+      const pubCfg = await api.getPublicConfig().catch(() => null);
+      if (pubCfg) {
+        setSupabaseAuthEnabled(Boolean(pubCfg.authEnabled));
+      }
+
+      const meRes = await api.getMe().catch((err) => {
+        if (pubCfg?.authEnabled) {
+          clearUserSession();
+          setCurrentUser(null);
+          setIsOperatorModalOpen(true);
+        }
+        return { user: pubCfg?.authEnabled ? null : currentUser };
+      });
+
+      if (meRes.user) {
+        setCurrentUser(meRes.user);
+        setActiveUserSession(meRes.user);
+      } else if (pubCfg?.authEnabled) {
+        const settingsRes = await api.getSettings().catch(() => null);
+        if (settingsRes?.settings) setSettings(settingsRes.settings);
+        return;
+      }
+
       const [
-        authRes,
         settingsRes,
         usersRes,
         customersRes,
@@ -170,7 +204,6 @@ export default function App() {
         receiptsRes,
         auditRes,
       ] = await Promise.all([
-        api.getMe().catch(() => ({ user: currentUser })),
         api.getSettings(),
         api.getUsers(),
         api.getCustomers(),
@@ -181,10 +214,6 @@ export default function App() {
         api.getAuditLogs(),
       ]);
 
-      if (authRes.user) {
-        setCurrentUser(authRes.user);
-        setActiveUserSession(authRes.user);
-      }
       setSettings(settingsRes.settings);
       setUsers(usersRes.users);
       setCustomers(customersRes.customers);
@@ -251,10 +280,81 @@ export default function App() {
   };
 
   useEffect(() => {
+    let unsubscribe: (() => void) | undefined;
+    initSupabaseClient().then((client) => {
+      if (client) {
+        const { data } = client.auth.onAuthStateChange((event) => {
+          if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'SIGNED_OUT') {
+            loadSystemData();
+          }
+        });
+        unsubscribe = () => data.subscription.unsubscribe();
+      }
+    });
     loadSystemData();
+    return () => {
+      if (unsubscribe) unsubscribe();
+    };
   }, []);
 
+  const handleSupabaseLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthFormError(null);
+    setAuthFormSuccess(null);
+    if (!loginEmail.trim() || !loginPassword) {
+      setAuthFormError('Email and password are required.');
+      return;
+    }
+    try {
+      setIsAuthenticating(true);
+      const { session, error } = await signInWithSupabasePassword(loginEmail.trim(), loginPassword);
+      if (error || !session) {
+        setAuthFormError(error || 'Sign-in failed. Verify your credentials.');
+        return;
+      }
+      const loginRes = await api.login({});
+      if (loginRes.user) {
+        setCurrentUser(loginRes.user);
+        setActiveUserSession(loginRes.user);
+      }
+      setLoginPassword('');
+      setIsOperatorModalOpen(false);
+      await loadSystemData();
+    } catch (err: any) {
+      setAuthFormError(err?.message || 'Unable to verify staff account.');
+    } finally {
+      setIsAuthenticating(false);
+    }
+  };
+
+  const handleSupabasePasswordReset = async () => {
+    setAuthFormError(null);
+    setAuthFormSuccess(null);
+    if (!loginEmail.trim()) {
+      setAuthFormError('Enter your staff email address first to receive a password reset link.');
+      return;
+    }
+    try {
+      setIsAuthenticating(true);
+      const res = await sendSupabasePasswordReset(loginEmail.trim());
+      if (!res.ok) {
+        setAuthFormError(res.error || 'Could not send reset email.');
+        return;
+      }
+      setAuthFormSuccess(`Password reset email sent to ${loginEmail.trim()}.`);
+    } finally {
+      setIsAuthenticating(false);
+    }
+  };
+
   const handleSwitchUser = async (user: User) => {
+    if (supabaseAuthEnabled) {
+      setLoginEmail(user.email);
+      setIsOperatorModalOpen(true);
+      setAuthFormError(null);
+      setAuthFormSuccess(null);
+      return;
+    }
     try {
       const res = await api.login({ userId: user.id });
       if (res.user) {
@@ -270,9 +370,12 @@ export default function App() {
     }
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    await signOutSupabase();
     clearUserSession();
     setCurrentUser(null);
+    setAuthFormError(null);
+    setAuthFormSuccess(null);
     setIsOperatorModalOpen(true);
   };
 
@@ -814,71 +917,134 @@ export default function App() {
               )}
             </div>
 
-            <div className="p-4 space-y-3 max-h-[70vh] overflow-y-auto">
-              <div className="text-xs text-slate-300">
-                Choose a registered operator to authenticate. All generated receipts, orders, recorded payments, and audit entries will be recorded under this name:
-              </div>
+            <div className="p-4 space-y-3 max-h-[75vh] overflow-y-auto">
+              {supabaseAuthEnabled ? (
+                <form onSubmit={handleSupabaseLogin} className="space-y-3">
+                  <div className="text-xs text-slate-300">
+                    Sign in with your verified D.A ROYAL XPRESS staff credentials:
+                  </div>
 
-              <div className="space-y-2">
-                {users
-                  .filter((u) => u.active)
-                  .map((u) => {
-                    const isCurrent = currentUser?.id === u.id;
-                    return (
-                      <button
-                        key={u.id}
-                        onClick={() => handleSwitchUser(u)}
-                        className={`w-full p-3 rounded-xl border text-left flex items-center justify-between gap-3 transition ${
-                          isCurrent
-                            ? 'bg-[#1c2436] border-[#d4af37] shadow-md ring-1 ring-[#d4af37]/40'
-                            : 'bg-[#151a26] border-slate-800 hover:bg-[#1b2130] hover:border-slate-700'
-                        }`}
-                      >
-                        <div className="flex items-center gap-3 min-w-0">
-                          <div
-                            className={`w-9 h-9 rounded-full flex items-center justify-center font-bold text-xs shrink-0 ${
-                              u.role === 'admin'
-                                ? 'bg-gradient-to-br from-[#d4af37] to-[#b38f24] text-slate-900'
-                                : u.role === 'manager'
-                                ? 'bg-gradient-to-br from-blue-600 to-blue-800 text-white'
-                                : 'bg-slate-700 text-slate-200'
+                  {authFormError && (
+                    <div className="p-2.5 rounded-lg bg-red-950/70 border border-red-500/50 text-red-200 text-xs">
+                      {authFormError}
+                    </div>
+                  )}
+                  {authFormSuccess && (
+                    <div className="p-2.5 rounded-lg bg-emerald-950/70 border border-emerald-500/50 text-emerald-200 text-xs">
+                      {authFormSuccess}
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-300 mb-1">Staff Email</label>
+                    <input
+                      type="email"
+                      required
+                      value={loginEmail}
+                      onChange={(e) => setLoginEmail(e.target.value)}
+                      placeholder="admin@daroyalxpress.com"
+                      className="w-full bg-[#181e2b] border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 font-mono focus:outline-none focus:border-[#d4af37]"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-300 mb-1">Password</label>
+                    <input
+                      type="password"
+                      required
+                      value={loginPassword}
+                      onChange={(e) => setLoginPassword(e.target.value)}
+                      placeholder="Enter your password"
+                      className="w-full bg-[#181e2b] border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-[#d4af37]"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between pt-1">
+                    <button
+                      type="button"
+                      onClick={handleSupabasePasswordReset}
+                      disabled={isAuthenticating}
+                      className="text-[11px] text-amber-300 hover:text-amber-200 underline"
+                    >
+                      Forgot password?
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={isAuthenticating}
+                      className="px-4 py-2 bg-gradient-to-r from-[#d4af37] to-[#b38f24] hover:from-[#e5be42] text-[#12151b] font-bold text-xs rounded-lg shadow transition disabled:opacity-50"
+                    >
+                      {isAuthenticating ? 'Signing in...' : 'Sign In'}
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <>
+                  <div className="text-xs text-slate-300">
+                    Choose a registered operator to authenticate. All generated receipts, orders, recorded payments, and audit entries will be recorded under this name:
+                  </div>
+
+                  <div className="space-y-2">
+                    {users
+                      .filter((u) => u.active)
+                      .map((u) => {
+                        const isCurrent = currentUser?.id === u.id;
+                        return (
+                          <button
+                            key={u.id}
+                            onClick={() => handleSwitchUser(u)}
+                            className={`w-full p-3 rounded-xl border text-left flex items-center justify-between gap-3 transition ${
+                              isCurrent
+                                ? 'bg-[#1c2436] border-[#d4af37] shadow-md ring-1 ring-[#d4af37]/40'
+                                : 'bg-[#151a26] border-slate-800 hover:bg-[#1b2130] hover:border-slate-700'
                             }`}
                           >
-                            {u.name.charAt(0)}
-                          </div>
-                          <div className="min-w-0">
-                            <div className="font-bold text-xs text-slate-100 truncate">
-                              {u.name}
+                            <div className="flex items-center gap-3 min-w-0">
+                              <div
+                                className={`w-9 h-9 rounded-full flex items-center justify-center font-bold text-xs shrink-0 ${
+                                  u.role === 'admin'
+                                    ? 'bg-gradient-to-br from-[#d4af37] to-[#b38f24] text-slate-900'
+                                    : u.role === 'manager'
+                                    ? 'bg-gradient-to-br from-blue-600 to-blue-800 text-white'
+                                    : 'bg-slate-700 text-slate-200'
+                                }`}
+                              >
+                                {u.name.charAt(0)}
+                              </div>
+                              <div className="min-w-0">
+                                <div className="font-bold text-xs text-slate-100 truncate">
+                                  {u.name}
+                                </div>
+                                <div className="text-[11px] text-slate-400 font-mono truncate">
+                                  {u.email}
+                                </div>
+                              </div>
                             </div>
-                            <div className="text-[11px] text-slate-400 font-mono truncate">
-                              {u.email}
-                            </div>
-                          </div>
-                        </div>
 
-                        <div className="flex flex-col items-end gap-1 shrink-0">
-                          <span
-                            className={`text-[9px] font-bold px-2 py-0.5 rounded border uppercase tracking-wider ${
-                              u.role === 'admin'
-                                ? 'bg-[#d4af37]/20 text-[#f5cf58] border-[#d4af37]/40'
-                                : u.role === 'manager'
-                                ? 'bg-blue-950 text-blue-300 border-blue-800'
-                                : 'bg-slate-800 text-slate-300 border-slate-700'
-                            }`}
-                          >
-                            {formatUserRole(u.role)}
-                          </span>
-                          {isCurrent && (
-                            <span className="text-[10px] font-semibold text-emerald-400 flex items-center gap-1">
-                              <CheckCircle2 className="w-3 h-3" />
-                              Active Now
-                            </span>
-                          )}
-                        </div>
-                      </button>
-                    );
-                  })}
-              </div>
+                            <div className="flex flex-col items-end gap-1 shrink-0">
+                              <span
+                                className={`text-[9px] font-bold px-2 py-0.5 rounded border uppercase tracking-wider ${
+                                  u.role === 'admin'
+                                    ? 'bg-[#d4af37]/20 text-[#f5cf58] border-[#d4af37]/40'
+                                    : u.role === 'manager'
+                                    ? 'bg-blue-950 text-blue-300 border-blue-800'
+                                    : 'bg-slate-800 text-slate-300 border-slate-700'
+                                }`}
+                              >
+                                {formatUserRole(u.role)}
+                              </span>
+                              {isCurrent && (
+                                <span className="text-[10px] font-semibold text-emerald-400 flex items-center gap-1">
+                                  <CheckCircle2 className="w-3 h-3" />
+                                  Active Now
+                                </span>
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })}
+                  </div>
+                </>
+              )}
 
               <div className="pt-2 text-[11px] text-slate-500 border-t border-slate-800/80">
                 Staff operator identity is permanently recorded in receipt audit metadata.

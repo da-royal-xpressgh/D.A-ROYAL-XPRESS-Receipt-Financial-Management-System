@@ -32,7 +32,7 @@
       "NGN": 0.01
     },
     "receiptPrefix": "DARX-REC",
-    "receiptNumberSequence": 1035,
+    "receiptNumberSequence": 1037,
     "receiptTerms": "1. OFFICIAL RECEIPT: Valid proof of payment for services rendered or products supplied by D.A ROYAL XPRESS.\n2. INSTALMENTS & DEPOSITS: Deposits secure project scheduling and production queues. All deposits are recognized strictly against this transaction reference.\n3. RELEASES & DELIVERABLES: Complete final deliverable files, production prints, framed plaques, or source code builds are released upon 100% full settlement of balance.\n4. VALIDATION: Any alteration, correction, or reprint is tracked via authenticated audit logs. For queries, contact +233 24 592 9496.",
     "defaultCurrency": "GHS",
     "taxRatePercent": 0,
@@ -78,6 +78,31 @@
     }
   ],
   "customers": [
+    {
+      "id": "cust_1796498016437",
+      "name": "Finance Client 1796498016424",
+      "phone": "+233 24 2848105",
+      "email": "client1796498016424@test.com",
+      "address": "Accra, Ghana",
+      "category": "Corporate",
+      "notes": "",
+      "createdAt": "2026-12-05T19:13:36.437Z",
+      "updatedAt": "2026-12-05T19:13:36.437Z",
+      "isArchived": true,
+      "archivedAt": "2026-12-05T19:13:36.513Z",
+      "archivedBy": "Amponsah Dennis, MIT (admin)"
+    },
+    {
+      "id": "cust_1796498016335",
+      "name": "Evelyn Addo",
+      "phone": "+233 24 333 4455",
+      "email": "evelyn@test.com",
+      "address": "Accra, Ghana",
+      "category": "Corporate",
+      "notes": "",
+      "createdAt": "2026-12-05T19:13:36.335Z",
+      "updatedAt": "2026-12-05T19:13:36.335Z"
+    },
     {
       "id": "cust_1794917767965",
       "name": "Finance Client 1794917767958",
@@ -679,18 +704,18 @@
   ],
   "transactions": [
     {
-      "id": "txn_1794917767987",
+      "id": "txn_1796498016455",
       "reference": "DARX-TXN-2026-0001",
-      "customerId": "cust_1794917767965",
-      "customerName": "Finance Client 1794917767958",
-      "customerPhone": "+233 24 1373165",
-      "customerEmail": "client1794917767958@test.com",
+      "customerId": "cust_1796498016437",
+      "customerName": "Finance Client 1796498016424",
+      "customerPhone": "+233 24 2848105",
+      "customerEmail": "client1796498016424@test.com",
       "customerAddress": "Accra, Ghana",
       "transactionDate": "2026-11-04",
       "currency": "GHS",
       "items": [
         {
-          "id": "item_1794917767987_0",
+          "id": "item_1796498016455_0",
           "productId": "",
           "name": "Executive Masterclass Enrollment",
           "description": "",
@@ -711,11 +736,45 @@
       "notes": "Archive protection verification order",
       "staffId": "usr_admin_01",
       "staffName": "Amponsah Dennis, MIT",
-      "createdAt": "2026-11-17T12:16:07.987Z",
-      "updatedAt": "2026-11-17T12:16:07.998Z"
+      "createdAt": "2026-12-05T19:13:36.455Z",
+      "updatedAt": "2026-12-05T19:13:36.475Z"
     }
   ],
   "payments": [
+    {
+      "id": "pay_1796498016475",
+      "transactionId": "txn_1796498016455",
+      "transactionReference": "DARX-TXN-2026-0001",
+      "customerId": "cust_1796498016437",
+      "customerName": "Finance Client 1796498016424",
+      "receiptId": "rec_1796498016475",
+      "receiptNumber": "DARX-REC-2026-001036",
+      "amount": 3500,
+      "currency": "GHS",
+      "paymentMethod": "Bank Transfer",
+      "paymentType": "Full Payment",
+      "referenceNote": "",
+      "staffId": "usr_admin_01",
+      "staffName": "Amponsah Dennis, MIT",
+      "createdAt": "2026-12-05T19:13:36.475Z"
+    },
+    {
+      "id": "pay_1796498016078",
+      "transactionId": "txn_1796498016038",
+      "transactionReference": "DARX-TXN-2026-0002",
+      "customerId": "cust_01",
+      "customerName": "Kojo Antwi",
+      "receiptId": "rec_1796498016078",
+      "receiptNumber": "DARX-REC-2026-001035",
+      "amount": 4200,
+      "currency": "GHS",
+      "paymentMethod": "Mobile Money",
+      "paymentType": "Full Payment",
+      "referenceNote": "Full tuition settled",
+      "staffId": "usr_admin_01",
+      "staffName": "Amponsah Dennis, MIT",
+      "createdAt": "2026-12-05T19:13:36.078Z"
+    },
     {
       "id": "pay_1794917767998",
       "transactionId": "txn_1794917767987",
@@ -1296,6 +1355,150 @@
     }
   ],
   "receipts": [
+    {
+      "id": "rec_1796498016475",
+      "receiptNumber": "DARX-REC-2026-001036",
+      "transactionId": "txn_1796498016455",
+      "paymentId": "pay_1796498016475",
+      "issueDate": "2026-11-04T12:00:00.000Z",
+      "staffId": "usr_admin_01",
+      "staffName": "Amponsah Dennis, MIT",
+      "snapshot": {
+        "company": {
+          "companyName": "D.A ROYAL XPRESS",
+          "tagline": "DESIGN • BRAND • PRINT • INNOVATE",
+          "motto": "Learn • Build • Innovate",
+          "corporateStatement": "Empowering Minds Through Technology, Innovation, and Practical Digital Skills.",
+          "brandStatement": "Transforming Ideas into Digital Solutions for a Smarter Future.",
+          "location": "Accra – Abeka, Ghana",
+          "address": "Accra – Abeka, Greater Accra Region, Ghana",
+          "website": "https://d-a-royal-xpress-technology-innovation-96646078177.europe-west2.run.app",
+          "email": "amponsahd9@gmail.com",
+          "phoneNumbers": [
+            "+233 24 592 9496",
+            "+233 24 132 7771"
+          ],
+          "founder": "Amponsah Dennis, MIT",
+          "logoUrl": "",
+          "signatureTitle": "Amponsah Dennis, MIT - Founder & Lead AI Trainer",
+          "signatureImage": ""
+        },
+        "customer": {
+          "id": "cust_1796498016437",
+          "name": "Finance Client 1796498016424",
+          "phone": "+233 24 2848105",
+          "email": "client1796498016424@test.com",
+          "address": "Accra, Ghana"
+        },
+        "transaction": {
+          "reference": "DARX-TXN-2026-0001",
+          "transactionDate": "2026-11-04",
+          "items": [
+            {
+              "id": "item_1796498016455_0",
+              "productId": "",
+              "name": "Executive Masterclass Enrollment",
+              "description": "",
+              "category": "Training",
+              "quantity": 1,
+              "unitPrice": 3500,
+              "lineTotal": 3500
+            }
+          ],
+          "subtotal": 3500,
+          "discountAmount": 0,
+          "taxAmount": 0,
+          "grandTotal": 3500,
+          "currency": "GHS",
+          "orderStatus": "New"
+        },
+        "payment": {
+          "paymentId": "pay_1796498016475",
+          "amountPaidThisReceipt": 3500,
+          "cumulativePaid": 3500,
+          "previousPaid": 0,
+          "remainingBalance": 0,
+          "paymentMethod": "Bank Transfer",
+          "paymentType": "Full Payment",
+          "paymentStatus": "Paid"
+        }
+      },
+      "notes": "Full payment completed.",
+      "status": "Paid",
+      "createdAt": "2026-12-05T19:13:36.475Z"
+    },
+    {
+      "id": "rec_1796498016078",
+      "receiptNumber": "DARX-REC-2026-001035",
+      "transactionId": "txn_1796498016038",
+      "paymentId": "pay_1796498016078",
+      "issueDate": "2026-11-01T12:00:00.000Z",
+      "staffId": "usr_admin_01",
+      "staffName": "Amponsah Dennis, MIT",
+      "snapshot": {
+        "company": {
+          "companyName": "D.A ROYAL XPRESS",
+          "tagline": "DESIGN • BRAND • PRINT • INNOVATE",
+          "motto": "Learn • Build • Innovate",
+          "corporateStatement": "Empowering Minds Through Technology, Innovation, and Practical Digital Skills.",
+          "brandStatement": "Transforming Ideas into Digital Solutions for a Smarter Future.",
+          "location": "Accra – Abeka, Ghana",
+          "address": "Accra – Abeka, Greater Accra Region, Ghana",
+          "website": "https://d-a-royal-xpress-technology-innovation-96646078177.europe-west2.run.app",
+          "email": "amponsahd9@gmail.com",
+          "phoneNumbers": [
+            "+233 24 592 9496",
+            "+233 24 132 7771"
+          ],
+          "founder": "Amponsah Dennis, MIT",
+          "logoUrl": "",
+          "signatureTitle": "Amponsah Dennis, MIT - Founder & Lead AI Trainer",
+          "signatureImage": ""
+        },
+        "customer": {
+          "id": "cust_01",
+          "name": "Kojo Antwi",
+          "phone": "+233 24 111 2233",
+          "email": "kojo@example.com",
+          "address": "Accra, Ghana"
+        },
+        "transaction": {
+          "reference": "DARX-TXN-2026-0002",
+          "transactionDate": "2026-11-01",
+          "items": [
+            {
+              "id": "item_1796498016038_0",
+              "productId": "",
+              "name": "AI Mobile Apps Masterclass – Advanced Level",
+              "description": "Production-grade AI mobile applications",
+              "category": "AI and Technology Training",
+              "quantity": 1,
+              "unitPrice": 4200,
+              "lineTotal": 4200
+            }
+          ],
+          "subtotal": 4200,
+          "discountAmount": 0,
+          "taxAmount": 0,
+          "grandTotal": 4200,
+          "currency": "GHS",
+          "orderStatus": "New"
+        },
+        "payment": {
+          "paymentId": "pay_1796498016078",
+          "amountPaidThisReceipt": 4200,
+          "cumulativePaid": 4200,
+          "previousPaid": 0,
+          "remainingBalance": 0,
+          "paymentMethod": "Mobile Money",
+          "paymentType": "Full Payment",
+          "paymentStatus": "Paid"
+        }
+      },
+      "notes": "Full tuition settled",
+      "status": "Paid",
+      "createdAt": "2026-12-05T19:13:36.078Z"
+    },
     {
       "id": "rec_1794917767998",
       "receiptNumber": "DARX-REC-2026-001034",
@@ -3967,6 +4170,22 @@
   ],
   "deliveryLogs": [
     {
+      "id": "del_1796498016349",
+      "receiptNumber": "DARX-REC-2026-001035",
+      "receiptId": "rec_1796498016078",
+      "customerId": "cust_01",
+      "customerName": "Kojo Antwi",
+      "recipientContact": "+233 24 111 2233",
+      "channel": "WhatsApp",
+      "exportFormat": "PDF",
+      "status": "Prepared",
+      "messageText": "Your D.A ROYAL XPRESS official receipt is ready.",
+      "providerDetails": "WhatsApp Web / Native intent prepared for +233 24 111 2233. Attachment requires user native dispatch confirmation.",
+      "staffId": "usr_admin_01",
+      "staffName": "Amponsah Dennis, MIT",
+      "createdAt": "2026-12-05T19:13:36.349Z"
+    },
+    {
       "id": "del_1794917767892",
       "receiptNumber": "DARX-REC-2026-001033",
       "receiptId": "rec_1794917767640",
@@ -4208,6 +4427,337 @@
     }
   ],
   "auditLogs": [
+    {
+      "id": "aud_1796498016800_qjxw4",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "ROLE_DELETED",
+      "category": "AUTH",
+      "details": "Permanently deleted custom role \"Temporary Supervisor 1796498016768\".",
+      "recordId": "role_1796498016776",
+      "createdAt": "2026-12-05T19:13:36.800Z"
+    },
+    {
+      "id": "aud_1796498016788_uoq67",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "ROLE_STATUS_TOGGLED",
+      "category": "AUTH",
+      "details": "Deactivated role \"Temporary Supervisor 1796498016768\".",
+      "recordId": "role_1796498016776",
+      "createdAt": "2026-12-05T19:13:36.788Z"
+    },
+    {
+      "id": "aud_1796498016776_fl96i",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "ROLE_CREATED",
+      "category": "AUTH",
+      "details": "Created custom role \"Temporary Supervisor 1796498016768\" with 1 permissions.",
+      "recordId": "role_1796498016776",
+      "createdAt": "2026-12-05T19:13:36.776Z"
+    },
+    {
+      "id": "aud_1796498016762_ckttg",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "ROLE_DELETED",
+      "category": "AUTH",
+      "details": "Permanently deleted custom role \"Deputy General Secretary Test 1796498016636\".",
+      "recordId": "role_1796498016654",
+      "createdAt": "2026-12-05T19:13:36.762Z"
+    },
+    {
+      "id": "aud_1796498016748_pnczz",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "ROLE_DELETED",
+      "category": "AUTH",
+      "details": "Permanently deleted custom role \"Assistant Records Coordinator\".",
+      "recordId": "role_1796498016677",
+      "createdAt": "2026-12-05T19:13:36.748Z"
+    },
+    {
+      "id": "aud_1796498016737_bry5x",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "USER_UPDATED",
+      "category": "AUTH",
+      "details": "Updated account details for Kofi Mensah Senior",
+      "recordId": "usr_stf_01",
+      "createdAt": "2026-12-05T19:13:36.737Z"
+    },
+    {
+      "id": "aud_1796498016716_kvcqy",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "USER_UPDATED",
+      "category": "AUTH",
+      "details": "Updated account details for Kofi Mensah Senior",
+      "recordId": "usr_stf_01",
+      "createdAt": "2026-12-05T19:13:36.716Z"
+    },
+    {
+      "id": "aud_1796498016678_vekq9",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "ROLE_DUPLICATED",
+      "category": "AUTH",
+      "details": "Duplicated role \"Deputy General Secretary Test 1796498016636\" as \"Assistant Records Coordinator\".",
+      "recordId": "role_1796498016677",
+      "createdAt": "2026-12-05T19:13:36.678Z"
+    },
+    {
+      "id": "aud_1796498016654_7xls0",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "ROLE_CREATED",
+      "category": "AUTH",
+      "details": "Created custom role \"Deputy General Secretary Test 1796498016636\" with 5 permissions.",
+      "recordId": "role_1796498016654",
+      "createdAt": "2026-12-05T19:13:36.654Z"
+    },
+    {
+      "id": "aud_1796498016513_p3tcq",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "CUSTOMER_ARCHIVED",
+      "category": "CUSTOMER",
+      "details": "Customer \"Finance Client 1796498016424\" archived from active management. Preserved 1 orders, 1 payments, and 1 statutory receipts intact.",
+      "recordId": "cust_1796498016437",
+      "createdAt": "2026-12-05T19:13:36.513Z"
+    },
+    {
+      "id": "aud_1796498016475_7ppik",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "RECEIPT_ISSUED",
+      "category": "RECEIPT",
+      "details": "Issued official receipt DARX-REC-2026-001036 for Finance Client 1796498016424",
+      "recordId": "rec_1796498016475",
+      "createdAt": "2026-12-05T19:13:36.475Z"
+    },
+    {
+      "id": "aud_1796498016475_ihpw1",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "PAYMENT_RECORDED",
+      "category": "PAYMENT",
+      "details": "Recorded Full Payment of GHS 3500.00 on DARX-TXN-2026-0001. Receipt: DARX-REC-2026-001036. Outstanding: GHS 0.00",
+      "recordId": "pay_1796498016475",
+      "createdAt": "2026-12-05T19:13:36.475Z"
+    },
+    {
+      "id": "aud_1796498016455_judym",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "TRANSACTION_CREATED",
+      "category": "TRANSACTION",
+      "details": "Created transaction DARX-TXN-2026-0001 for Finance Client 1796498016424 (Total: GHS 3500.00, Date: 2026-11-04)",
+      "recordId": "txn_1796498016455",
+      "createdAt": "2026-12-05T19:13:36.455Z"
+    },
+    {
+      "id": "aud_1796498016437_qgy9i",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "CUSTOMER_CREATED",
+      "category": "CUSTOMER",
+      "details": "Added customer: Finance Client 1796498016424",
+      "recordId": "cust_1796498016437",
+      "createdAt": "2026-12-05T19:13:36.437Z"
+    },
+    {
+      "id": "aud_1796498016407_ub5r8",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "CUSTOMER_DELETED",
+      "category": "CUSTOMER",
+      "details": "Deleted customer \"Disposable Test Client\" (No associated financial records).",
+      "recordId": "cust_1796498016389",
+      "createdAt": "2026-12-05T19:13:36.407Z"
+    },
+    {
+      "id": "aud_1796498016389_qxufx",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "CUSTOMER_CREATED",
+      "category": "CUSTOMER",
+      "details": "Added customer: Disposable Test Client",
+      "recordId": "cust_1796498016389",
+      "createdAt": "2026-12-05T19:13:36.389Z"
+    },
+    {
+      "id": "aud_1796498016377_8e14q",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "SETTINGS_UPDATED",
+      "category": "SETTINGS",
+      "details": "Updated company profile and financial parameters.",
+      "createdAt": "2026-12-05T19:13:36.377Z"
+    },
+    {
+      "id": "aud_1796498016349_yqegk",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "RECEIPT_DELIVERED",
+      "category": "DELIVERY",
+      "details": "Receipt DARX-REC-2026-001035 dispatched via WhatsApp to +233 24 111 2233 (Status: Prepared)",
+      "recordId": "del_1796498016349",
+      "createdAt": "2026-12-05T19:13:36.349Z"
+    },
+    {
+      "id": "aud_1796498016335_jowyk",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "CUSTOMER_CREATED",
+      "category": "CUSTOMER",
+      "details": "Added customer: Evelyn Addo",
+      "recordId": "cust_1796498016335",
+      "createdAt": "2026-12-05T19:13:36.335Z"
+    },
+    {
+      "id": "aud_1796498016296_et80o",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "AUDIT_RETENTION_APPLIED",
+      "category": "AUDIT",
+      "details": "Retention policy enforced: Standard 7-Year Statutory Audit Retention. Complete ledger compliance sealed",
+      "createdAt": "2026-12-05T19:13:36.296Z"
+    },
+    {
+      "id": "aud_1796498016283_b1ar6",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "AUDIT_LOG_ANNOTATED",
+      "category": "AUDIT",
+      "details": "Administrator annotated audit record aud_1796498016240_fqvhw (ALL_ORDERS_CLEARED): Verified by Executive Director Dennis Amponsah",
+      "recordId": "aud_1796498016240_fqvhw",
+      "createdAt": "2026-12-05T19:13:36.283Z"
+    },
+    {
+      "id": "aud_1796498016240_fqvhw",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "ALL_ORDERS_CLEARED",
+      "category": "TRANSACTION",
+      "details": "Cleared 2 active service orders. Customer ledgers, receipts, and payment records remain preserved.",
+      "createdAt": "2026-12-05T19:13:36.240Z",
+      "annotation": "Verified by Executive Director Dennis Amponsah",
+      "retentionTag": "Permanent Compliance Archive",
+      "annotatedBy": "Amponsah Dennis, MIT",
+      "annotatedAt": "2026-12-05T19:13:36.283Z"
+    },
+    {
+      "id": "aud_1796498016202_3j7m5",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "ORDER_DELETED",
+      "category": "TRANSACTION",
+      "details": "Deleted service order DARX-TXN-2026-0002 for customer Kojo Antwi (Total: GHS 4200.00). Customer records, payments, and generated receipts remain intact.",
+      "recordId": "txn_1796498016038",
+      "createdAt": "2026-12-05T19:13:36.202Z"
+    },
+    {
+      "id": "aud_1796498016176_2b159",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "STAFF_DELETED",
+      "category": "AUTH",
+      "details": "Deleted staff member: Temp Tester (staff, tester_qa@daroyalxpress.com). Account access revoked.",
+      "recordId": "usr_1796498016163",
+      "createdAt": "2026-12-05T19:13:36.176Z"
+    },
+    {
+      "id": "aud_1796498016163_10920",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "USER_CREATED",
+      "category": "AUTH",
+      "details": "Created staff account for Temp Tester (staff)",
+      "recordId": "usr_1796498016163",
+      "createdAt": "2026-12-05T19:13:36.163Z"
+    },
+    {
+      "id": "aud_1796498016132_gwl2h",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "USER_UPDATED",
+      "category": "AUTH",
+      "details": "Updated account details for Kofi Mensah Senior",
+      "recordId": "usr_stf_01",
+      "createdAt": "2026-12-05T19:13:36.132Z"
+    },
+    {
+      "id": "aud_1796498016107_dtlk2",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "TRANSACTION_CREATED",
+      "category": "TRANSACTION",
+      "details": "Created transaction DARX-TXN-2026-0003 for Nana Yaa (Total: USD 1500.00, Date: 2026-12-05)",
+      "recordId": "txn_1796498016106",
+      "createdAt": "2026-12-05T19:13:36.107Z"
+    },
+    {
+      "id": "aud_1796498016078_lyx90",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "RECEIPT_ISSUED",
+      "category": "RECEIPT",
+      "details": "Issued official receipt DARX-REC-2026-001035 for Kojo Antwi",
+      "recordId": "rec_1796498016078",
+      "createdAt": "2026-12-05T19:13:36.078Z"
+    },
+    {
+      "id": "aud_1796498016078_gt59h",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "PAYMENT_RECORDED",
+      "category": "PAYMENT",
+      "details": "Recorded Full Payment of GHS 4200.00 on DARX-TXN-2026-0002. Receipt: DARX-REC-2026-001035. Outstanding: GHS 0.00",
+      "recordId": "pay_1796498016078",
+      "createdAt": "2026-12-05T19:13:36.078Z"
+    },
+    {
+      "id": "aud_1796498016038_e4skl",
+      "userId": "usr_admin_01",
+      "userName": "Amponsah Dennis, MIT",
+      "userRole": "admin",
+      "action": "TRANSACTION_CREATED",
+      "category": "TRANSACTION",
+      "details": "Created transaction DARX-TXN-2026-0002 for Kojo Antwi (Total: GHS 4200.00, Date: 2026-11-01)",
+      "recordId": "txn_1796498016038",
+      "createdAt": "2026-12-05T19:13:36.038Z"
+    },
     {
       "id": "aud_1794917768264_lhohe",
       "userId": "usr_admin_01",

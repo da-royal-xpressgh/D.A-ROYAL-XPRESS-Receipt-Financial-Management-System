@@ -60,6 +60,7 @@ export const StaffAndAuditView: React.FC<StaffAndAuditViewProps> = ({
   const [formEmail, setFormEmail] = useState('');
   const [formRole, setFormRole] = useState<UserRole>('staff');
   const [formPhone, setFormPhone] = useState('');
+  const [formPassword, setFormPassword] = useState('');
   const [formActive, setFormActive] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -313,6 +314,7 @@ export const StaffAndAuditView: React.FC<StaffAndAuditViewProps> = ({
     setFormEmail('');
     setFormRole('staff');
     setFormPhone('');
+    setFormPassword('');
     setFormActive(true);
     setFormError(null);
     setIsModalOpen(true);
@@ -324,6 +326,7 @@ export const StaffAndAuditView: React.FC<StaffAndAuditViewProps> = ({
     setFormEmail(u.email);
     setFormRole(u.role);
     setFormPhone(u.phone || '');
+    setFormPassword('');
     setFormActive(u.active);
     setFormError(null);
     setIsModalOpen(true);
@@ -354,6 +357,7 @@ export const StaffAndAuditView: React.FC<StaffAndAuditViewProps> = ({
           email: formEmail.trim(),
           role: formRole,
           phone: formPhone.trim(),
+          ...(formPassword.trim().length >= 8 ? { password: formPassword.trim() } : {}),
         });
         showSuccess(`Staff account created for ${formName}.`);
       }
@@ -1413,6 +1417,22 @@ export const StaffAndAuditView: React.FC<StaffAndAuditViewProps> = ({
                   className="w-full bg-[#181e2b] border border-slate-700 rounded-lg px-3 py-2 text-slate-100 font-mono focus:outline-none focus:border-[#d4af37]"
                 />
               </div>
+
+              {!editingUser && (
+                <div>
+                  <label className="font-semibold text-slate-300 block mb-1">
+                    Initial Sign-In Password (Optional, min 8 chars)
+                  </label>
+                  <input
+                    type="password"
+                    minLength={8}
+                    placeholder="Used when Supabase Auth is connected"
+                    value={formPassword}
+                    onChange={(e) => setFormPassword(e.target.value)}
+                    className="w-full bg-[#181e2b] border border-slate-700 rounded-lg px-3 py-2 text-slate-100 focus:outline-none focus:border-[#d4af37]"
+                  />
+                </div>
+              )}
 
               {editingUser && (
                 <div className="flex items-center gap-2 pt-1">

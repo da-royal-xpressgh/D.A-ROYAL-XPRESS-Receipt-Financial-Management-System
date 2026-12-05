@@ -9,6 +9,7 @@ import {
   DeliveryLog,
   AuditLog,
 } from '../types';
+import { getSupabaseAccessToken } from '../lib/supabase';
 
 let activeUser: User | null = null;
 
@@ -58,11 +59,14 @@ async function apiRequest<T>(url: string, options: RequestInit = {}): Promise<T>
   }
 
   const user = getActiveUserSession();
+  const accessToken = await getSupabaseAccessToken().catch(() => null);
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...(options.headers as Record<string, string>),
   };
-  if (user?.id) {
+  if (accessToken) {
+    headers['Authorization'] = `Bearer ${accessToken}`;
+  } else if (user?.id) {
     headers['x-user-id'] = user.id;
   }
 
@@ -83,12 +87,33 @@ async function apiRequest<T>(url: string, options: RequestInit = {}): Promise<T>
 }
 
 export const api = {
+  // Public Config & Live DB Health
+  getPublicConfig: async (): Promise<{
+    supabaseUrl: string;
+    supabaseAnonKey: string;
+    authEnabled: boolean;
+    dbMode: 'postgres' | 'json_fallback';
+  }> => apiRequest('/api/config/public'),
+  getDbStatus: async (): Promise<{
+    dbMode: 'postgres' | 'json_fallback';
+    supabaseConfigured: boolean;
+    authEnforced: boolean;
+    postgresConnected: boolean;
+    tableCount: number;
+    appliedMigrations: string[];
+    storageConfigured: boolean;
+    missingEnvVars: string[];
+    error: string | null;
+  }> => apiRequest('/api/system/db-status'),
+
   // Auth & Users
   getMe: async (): Promise<{ user: User }> => apiRequest('/api/auth/me'),
   login: async (payload: { userId?: string; email?: string }): Promise<{ user: User }> =>
     apiRequest('/api/auth/login', { method: 'POST', body: JSON.stringify(payload) }),
   getUsers: async (): Promise<{ users: User[] }> => apiRequest('/api/users'),
-  createUser: async (payload: Partial<User>): Promise<{ user: User }> =>
+  createUser: async (
+    payload: Partial<User> & { password?: string; sendInvite?: boolean }
+  ): Promise<{ user: User }> =>
     apiRequest('/api/users', { method: 'POST', body: JSON.stringify(payload) }),
   updateUser: async (id: string, payload: Partial<User>): Promise<{ user: User }> =>
     apiRequest(`/api/users/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
@@ -108,12 +133,30 @@ export const api = {
   duplicateRole: async (id: string, newName?: string): Promise<{ role: any; message: string }> =>
     apiRequest(`/api/roles/${id}/duplicate`, { method: 'POST', body: JSON.stringify({ name: newName }) }),
 
-  // Settings
+  // Settings & Attachments
   getSettings: async (): Promise<{ settings: CompanySettings }> => apiRequest('/api/settings'),
   updateSettings: async (settings: Partial<CompanySettings>): Promise<{ settings: CompanySettings }> =>
     apiRequest('/api/settings', { method: 'PUT', body: JSON.stringify(settings) }),
   uploadLogo: async (logoDataUrl: string): Promise<{ logoUrl: string; message: string }> =>
     apiRequest('/api/settings/logo', { method: 'POST', body: JSON.stringify({ logoDataUrl }) }),
+  getAttachments: async (entityType?: string, entityId?: string): Promise<{ attachments: any[] }> => {
+    const params = new URLSearchParams();
+    if (entityType) params.set('entityType', entityType);
+    if (entityId) params.set('entityId', entityId);
+    const qs = params.toString();
+    return apiRequest(`/api/attachments${qs ? `?${qs}` : ''}`);
+  },
+  uploadAttachment: async (payload: {
+    bucket: 'company-assets' | 'staff-avatars' | 'receipt-attachments' | 'financial-documents';
+    fileName: string;
+    contentType: string;
+    base64Data: string;
+    entityType: 'company_logo' | 'staff_avatar' | 'receipt' | 'transaction' | 'financial_document';
+    entityId: string;
+  }): Promise<{ attachment: any; url: string | null }> =>
+    apiRequest('/api/attachments', { method: 'POST', body: JSON.stringify(payload) }),
+  getAttachmentUrl: async (id: string): Promise<{ url: string }> =>
+    apiRequest(`/api/attachments/${id}/url`),
 
   // Customers
   getCustomers: async (): Promise<{ customers: Customer[] }> => apiRequest('/api/customers'),
