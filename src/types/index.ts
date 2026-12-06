@@ -57,10 +57,29 @@ export interface User {
   email: string;
   role: UserRole;
   phone?: string;
+  department?: string;
   avatar?: string;
   active: boolean;
+  hasAuthAccount?: boolean;
   customPermissions?: string[];
   createdAt: string;
+}
+
+export interface StaffAccessRequest {
+  id: string;
+  fullName: string;
+  email: string;
+  phone?: string;
+  department?: string;
+  requestedRole: string;
+  notes?: string;
+  status: 'pending' | 'approved' | 'declined';
+  reviewedBy?: string;
+  reviewedByName?: string;
+  reviewedAt?: string;
+  reviewNote?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface CompanySettings {
@@ -191,8 +210,8 @@ export interface Payment {
   transactionReference: string;
   customerId: string;
   customerName: string;
-  receiptId: string;
-  receiptNumber: string;
+  receiptId?: string | null;
+  receiptNumber?: string;
   amount: number;
   currency: string;
   paymentMethod: PaymentMethod;

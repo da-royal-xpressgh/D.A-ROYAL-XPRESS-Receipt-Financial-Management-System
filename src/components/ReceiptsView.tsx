@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { Receipt, CompanySettings, UserRole } from '../types';
+import { Receipt, Payment, CompanySettings, UserRole } from '../types';
 import { api } from '../services/api';
 import { OFFICIAL_COMPANY_INFO } from '../constants/company';
+import { formatGhanaDate, formatGhanaDateTime } from '../utils/date';
 import {
   FileText,
   Search,
@@ -22,21 +23,27 @@ import {
 
 interface ReceiptsViewProps {
   receipts: Receipt[];
+  payments?: Payment[];
   settings: CompanySettings;
   onRefresh: () => void;
   onViewReceipt: (receipt: Receipt) => void;
   onDeliverReceipt: (receipt: Receipt) => void;
   userRole: UserRole;
+  canCreateReceipt?: boolean;
 }
 
 export const ReceiptsView: React.FC<ReceiptsViewProps> = ({
   receipts,
+  payments = [],
   settings,
   onRefresh,
   onViewReceipt,
   onDeliverReceipt,
   userRole,
+  canCreateReceipt = true,
 }) => {
+  const [generatingPaymentId, setGeneratingPaymentId] = useState<string | null>(null);
+  const [issueError, setIssueError] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [currencyFilter, setCurrencyFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
@@ -133,6 +140,23 @@ export const ReceiptsView: React.FC<ReceiptsViewProps> = ({
     }
   };
 
+  const pendingPayments = payments.filter((p) => !p.receiptId && p.paymentType !== 'Refund');
+
+  const handleGenerateOfficialReceipt = async (paymentId: string) => {
+    if (generatingPaymentId) return;
+    try {
+      setGeneratingPaymentId(paymentId);
+      setIssueError(null);
+      const res = await api.generateReceipt({ paymentId });
+      onRefresh();
+      onViewReceipt(res.receipt);
+    } catch (err: any) {
+      setIssueError(err.message || 'Failed to issue official receipt.');
+    } finally {
+      setGeneratingPaymentId(null);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Header Bar */}
@@ -165,6 +189,81 @@ export const ReceiptsView: React.FC<ReceiptsViewProps> = ({
           </div>
         )}
       </div>
+
+      {/* Recorded Payments Awaiting Official Receipt */}
+      {pendingPayments.length > 0 && (
+        <div className="bg-[#141824] border border-[#d4af37]/35 rounded-xl p-4 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h2 className="font-heading font-bold text-sm text-[#f5cf58] flex items-center gap-2">
+                <Clock className="w-4 h-4 shrink-0" />
+                <span>Recorded Payments Awaiting Official Receipt ({pendingPayments.length})</span>
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                These payments are recorded in the financial ledger. Issue official sequential receipts individually when ready.
+              </p>
+            </div>
+          </div>
+
+          {issueError && (
+            <div className="p-2.5 bg-red-950/70 border border-red-500/50 rounded-lg text-red-200 text-xs flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+              <span>{issueError}</span>
+            </div>
+          )}
+
+          <div className="divide-y divide-slate-800/80 border border-slate-800 rounded-lg overflow-hidden bg-[#10131c]">
+            {pendingPayments.map((p) => {
+              const sym = OFFICIAL_COMPANY_INFO.currencySymbols[p.currency] || p.currency;
+              return (
+                <div
+                  key={p.id}
+                  className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs hover:bg-slate-800/30 transition"
+                >
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-mono font-bold text-slate-100">
+                        {p.transactionReference || p.transactionId}
+                      </span>
+                      <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-950/60 text-emerald-300 border border-emerald-800/40">
+                        {p.paymentType} · {p.paymentMethod}
+                      </span>
+                    </div>
+                    <div className="text-slate-300 font-medium mt-0.5">{p.customerName}</div>
+                    <div className="text-[11px] text-slate-500">
+                      Recorded {formatGhanaDateTime(p.createdAt)} · Staff: {p.staffName || 'Staff'}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between sm:justify-end gap-3">
+                    <div className="font-mono font-bold text-emerald-400 text-sm">
+                      {sym}{' '}
+                      {Number(p.amount || 0).toLocaleString('en-US', {
+                        minimumFractionDigits: 2,
+                      })}
+                    </div>
+                    {canCreateReceipt && (
+                      <button
+                        type="button"
+                        disabled={generatingPaymentId === p.id}
+                        onClick={() => handleGenerateOfficialReceipt(p.id)}
+                        className="flex items-center gap-1.5 px-3.5 py-1.5 bg-gradient-to-r from-[#d4af37] to-[#b38f24] hover:from-[#e5be42] text-[#12151b] font-bold text-xs rounded-lg shadow transition disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {generatingPaymentId === p.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <FileText className="w-3.5 h-3.5" />
+                        )}
+                        <span>Generate Official Receipt</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Filter Toolbar */}
       <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 bg-[#131722] p-3 rounded-xl border border-slate-800">
@@ -271,7 +370,7 @@ export const ReceiptsView: React.FC<ReceiptsViewProps> = ({
                           {r.receiptNumber}
                         </button>
                         <div className="text-[10.5px] text-slate-500">
-                          {new Date(r.issueDate || r.createdAt || Date.now()).toLocaleDateString()} ({new Date(r.issueDate || r.createdAt || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}) · Staff: {r.staffName || 'Staff'}
+                          {formatGhanaDateTime(r.issueDate || r.createdAt)} · Staff: {r.staffName || 'Staff'}
                         </div>
                       </td>
 
@@ -483,7 +582,7 @@ export const ReceiptsView: React.FC<ReceiptsViewProps> = ({
                 </div>
                 <div className="flex justify-between">
                   <span className="text-slate-400">Issued Date:</span>
-                  <span>{new Date(receiptToDelete.issueDate || receiptToDelete.createdAt || Date.now()).toLocaleDateString()}</span>
+                  <span>{formatGhanaDate(receiptToDelete.issueDate || receiptToDelete.createdAt)}</span>
                 </div>
               </div>
 

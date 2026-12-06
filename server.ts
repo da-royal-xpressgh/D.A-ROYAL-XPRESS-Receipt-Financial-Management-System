@@ -13,18 +13,29 @@ import {
   type RepositoryUser,
 } from './server/db';
 import {
+  buildGroundedAiSystemInstruction,
+  classifyAssistantIntent,
+} from './src/knowledge/companyKnowledge';
+import {
+  getDatabaseConfigDiagnostics,
   getMissingSupabaseEnvVars,
+  getPgPool,
   getSignedAttachmentUrl,
   getSupabaseAdmin,
   getSupabasePublicKey,
   getSupabaseServiceRoleKey,
   getSupabaseUrl,
+  inspectAuthSyncDiagnostics,
   isPostgresConfigured,
   isSupabaseConfigured,
   uploadFileToSupabaseStorage,
   verifyPostgresSchema,
   verifySupabaseJwt,
 } from './server/supabase';
+import {
+  cleanupVerifiedTestRecords,
+  createLiveDatabaseBackupAndInventory,
+} from './server/auditAndBackup';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -34,40 +45,115 @@ function isStrictSupabaseAuthActive(): boolean {
   return isSupabaseConfigured() && Boolean(getSupabaseServiceRoleKey());
 }
 
+function sanitizeUserForApi(user: RepositoryUser) {
+  const { authUserId, profileUuid, ...safe } = user;
+  return {
+    ...safe,
+    hasAuthAccount: Boolean(user.hasAuthAccount ?? authUserId),
+  };
+}
+
 function handleRouteError(res: Response, err: any, fallbackMessage: string) {
   if (err instanceof AppError) {
     return res.status(err.status).json({ success: false, error: err.message });
   }
-  console.error(fallbackMessage, err);
+  console.error(fallbackMessage, err?.message || 'Unexpected server error');
   return res.status(500).json({
     success: false,
     error: err?.message || fallbackMessage,
   });
 }
 
+type AuthContextResult =
+  | { status: 'authenticated'; user: RepositoryUser }
+  | { status: 'missing_token'; httpStatus: 401; code: 'AUTH_REQUIRED'; error: string }
+  | { status: 'invalid_token'; httpStatus: 401; code: 'INVALID_SESSION'; error: string }
+  | { status: 'missing_profile'; httpStatus: 403; code: 'PROFILE_NOT_FOUND'; error: string }
+  | { status: 'inactive_account'; httpStatus: 403; code: 'ACCOUNT_INACTIVE'; error: string };
+
+async function resolveAuthContext(
+  req: Request,
+  repo: DatabaseRepository
+): Promise<AuthContextResult> {
+  if (isStrictSupabaseAuthActive()) {
+    const authHeader = (req.headers.authorization || '').trim();
+    if (!authHeader.toLowerCase().startsWith('bearer ')) {
+      return {
+        status: 'missing_token',
+        httpStatus: 401,
+        code: 'AUTH_REQUIRED',
+        error: 'Supabase authentication required. Sign in with your registered staff email and password.',
+      };
+    }
+
+    const token = authHeader.slice(7).trim();
+    if (!token) {
+      return {
+        status: 'missing_token',
+        httpStatus: 401,
+        code: 'AUTH_REQUIRED',
+        error: 'Supabase authentication required. Sign in with your registered staff email and password.',
+      };
+    }
+
+    const verified = await verifySupabaseJwt(token);
+    if (!verified) {
+      return {
+        status: 'invalid_token',
+        httpStatus: 401,
+        code: 'INVALID_SESSION',
+        error: 'Your authentication session is invalid or expired. Please sign in again.',
+      };
+    }
+
+    const lookup = await repo.resolveAuthUserStatus(verified.authUserId, verified.email);
+    if (lookup.status === 'missing') {
+      return {
+        status: 'missing_profile',
+        httpStatus: 403,
+        code: 'PROFILE_NOT_FOUND',
+        error:
+          'Your Supabase account is authenticated, but no active staff profile exists in D.A ROYAL XPRESS. Contact an administrator.',
+      };
+    }
+    if (lookup.status === 'inactive') {
+      return {
+        status: 'inactive_account',
+        httpStatus: 403,
+        code: 'ACCOUNT_INACTIVE',
+        error:
+          'Your staff account has been deactivated in D.A ROYAL XPRESS. Contact an administrator.',
+      };
+    }
+    return { status: 'authenticated', user: lookup.user };
+  }
+
+  const userId = (req.headers['x-user-id'] as string | undefined)?.trim();
+  const user = userId ? await repo.findUserById(userId) : await repo.getDefaultAdminUser();
+  if (!user) {
+    return {
+      status: 'missing_profile',
+      httpStatus: 403,
+      code: 'PROFILE_NOT_FOUND',
+      error:
+        'Your Supabase account is authenticated, but no active staff profile exists in D.A ROYAL XPRESS. Contact an administrator.',
+    };
+  }
+  return { status: 'authenticated', user };
+}
+
 async function resolveRequestUser(
   req: Request,
   repo: DatabaseRepository
 ): Promise<RepositoryUser | null> {
-  const authHeader = (req.headers.authorization || '').trim();
-  if (authHeader.toLowerCase().startsWith('bearer ') && isStrictSupabaseAuthActive()) {
-    const token = authHeader.slice(7).trim();
-    if (!token) return null;
-    const verified = await verifySupabaseJwt(token);
-    if (!verified) return null;
-    return repo.findUserByAuthIdOrEmail(verified.authUserId, verified.email);
+  const ctx = await resolveAuthContext(req, repo);
+  if (ctx.status === 'authenticated') {
+    return ctx.user;
   }
-
-  // When full Supabase Auth is active in production, do not allow header spoofing
-  if (isStrictSupabaseAuthActive()) {
-    return null;
+  if (ctx.status === 'missing_profile' || ctx.status === 'inactive_account') {
+    throw new AppError(ctx.error, ctx.httpStatus);
   }
-
-  const userId = (req.headers['x-user-id'] as string | undefined)?.trim();
-  if (userId) {
-    return repo.findUserById(userId);
-  }
-  return repo.getDefaultAdminUser();
+  return null;
 }
 
 async function startServer() {
@@ -76,6 +162,27 @@ async function startServer() {
 
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+
+  // Block direct HTTP access to internal server code, database files, backups, migrations, and env files
+  app.use((req: Request, res: Response, next) => {
+    const reqPath = (req.path || '').toLowerCase();
+    const blockedPrefixes = [
+      '/data',
+      '/backups',
+      '/server',
+      '/supabase',
+      '/scripts',
+      '/.env',
+      '/package.json',
+      '/package-lock.json',
+      '/qa_test_suite',
+      '/tsconfig',
+    ];
+    if (blockedPrefixes.some((prefix) => reqPath === prefix || reqPath.startsWith(`${prefix}/`) || reqPath.startsWith(`${prefix}.`))) {
+      return res.status(403).json({ success: false, error: 'Access denied.' });
+    }
+    next();
+  });
 
   // ============================================================================
   // 0. PUBLIC CONFIG & LIVE DATABASE HEALTH ENDPOINTS (NO SECRETS EXPOSED)
@@ -103,6 +210,8 @@ async function startServer() {
         ? await verifyPostgresSchema()
         : { connected: false, existingTables: [], appliedMigrations: [], error: 'DATABASE_URL is not configured.' };
 
+      const authSync = await inspectAuthSyncDiagnostics(pgStatus.connected ? getPgPool() : null);
+
       res.json({
         success: true,
         dbMode: repo.getMode(),
@@ -112,8 +221,11 @@ async function startServer() {
         tableCount: pgStatus.existingTables.length,
         existingTables: pgStatus.existingTables,
         appliedMigrations: pgStatus.appliedMigrations,
+        recordCounts: (pgStatus as any).recordCounts || {},
         storageConfigured: Boolean(getSupabaseAdmin()),
         missingEnvVars,
+        connectionDiagnostics: getDatabaseConfigDiagnostics(),
+        authSync,
         error: pgStatus.error || null,
       });
     } catch (err) {
@@ -127,13 +239,15 @@ async function startServer() {
   app.get('/api/auth/me', async (req: Request, res: Response) => {
     try {
       const repo = await getRepository();
-      const user = await resolveRequestUser(req, repo);
-      if (!user) {
-        return res
-          .status(401)
-          .json({ success: false, error: 'User session not found or account is deactivated.' });
+      const authCtx = await resolveAuthContext(req, repo);
+      if (authCtx.status !== 'authenticated') {
+        return res.status(authCtx.httpStatus).json({
+          success: false,
+          code: authCtx.code,
+          error: authCtx.error,
+        });
       }
-      res.json({ success: true, user });
+      res.json({ success: true, user: sanitizeUserForApi(authCtx.user) });
     } catch (err) {
       handleRouteError(res, err, 'Failed to load current user.');
     }
@@ -143,13 +257,15 @@ async function startServer() {
     try {
       const repo = await getRepository();
       if (isStrictSupabaseAuthActive()) {
-        const currentUser = await resolveRequestUser(req, repo);
-        if (!currentUser) {
-          return res.status(401).json({
+        const authCtx = await resolveAuthContext(req, repo);
+        if (authCtx.status !== 'authenticated') {
+          return res.status(authCtx.httpStatus).json({
             success: false,
-            error: 'Supabase authentication required. Sign in with your registered staff email and password.',
+            code: authCtx.code,
+            error: authCtx.error,
           });
         }
+        const currentUser = authCtx.user;
         await repo.recordAudit(
           currentUser,
           'USER_LOGIN',
@@ -157,14 +273,184 @@ async function startServer() {
           `Authenticated operator session verified: ${currentUser.name} (${currentUser.role})`,
           currentUser.id
         );
-        return res.json({ success: true, user: currentUser });
+        return res.json({ success: true, user: sanitizeUserForApi(currentUser) });
       }
 
       const { userId, email } = req.body;
       const user = await repo.login({ userId, email });
-      res.json({ success: true, user });
+      res.json({ success: true, user: sanitizeUserForApi(user) });
     } catch (err) {
       handleRouteError(res, err, 'Login failed.');
+    }
+  });
+
+  app.post('/api/auth/register', async (_req: Request, res: Response) => {
+    return res.status(403).json({
+      success: false,
+      code: 'PUBLIC_REGISTRATION_DISABLED',
+      error:
+        'Unrestricted public self-registration is disabled. D.A ROYAL XPRESS staff accounts must be provisioned by an authorized Administrator. Submit a staff access request or contact your administrator.',
+    });
+  });
+
+  app.post('/api/auth/access-request', async (req: Request, res: Response) => {
+    try {
+      const repo = await getRepository();
+      const body = req.body || {};
+
+      const fullName = String(body.fullName || body.name || '').trim();
+      const email = String(body.email || '').trim().toLowerCase();
+      const phone = String(body.phone || '').trim();
+      const department = String(body.department || 'Operations').trim() || 'Operations';
+      const requestedRole = String(body.requestedRole || 'staff').trim().toLowerCase() || 'staff';
+      const notes = String(body.notes || '').trim();
+
+      if (fullName.length < 2 || fullName.length > 120) {
+        return res.status(400).json({
+          success: false,
+          error: 'Full name must be between 2 and 120 characters.',
+        });
+      }
+
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return res.status(400).json({
+          success: false,
+          error: 'Enter a valid work email address.',
+        });
+      }
+
+      if (phone.length < 7 || phone.length > 30) {
+        return res.status(400).json({
+          success: false,
+          error: 'Enter a valid contact phone number.',
+        });
+      }
+
+      // Strictly prevent visitors from requesting Administrator or IT System Admin privileges
+      if (
+        requestedRole === 'admin' ||
+        requestedRole === 'it_system_admin' ||
+        body.isAdmin === true
+      ) {
+        return res.status(403).json({
+          success: false,
+          error:
+            'Administrator and system-level privileges cannot be requested through onboarding forms. Select a standard staff role.',
+        });
+      }
+
+      const allowedRequestedRoles = new Set([
+        'staff',
+        'receptionist',
+        'customer_service_officer',
+        'sales_marketing_officer',
+        'records_officer',
+        'finance_officer',
+        'operations_manager',
+      ]);
+      const safeRequestedRole = allowedRequestedRoles.has(requestedRole) ? requestedRole : 'staff';
+
+      // Duplicate check against active & inactive staff profiles
+      const existingUsers = await repo.getUsers();
+      if (existingUsers.some((u) => String(u.email || '').trim().toLowerCase() === email)) {
+        return res.status(409).json({
+          success: false,
+          error:
+            'A staff profile with this email already exists. Please sign in or use Forgot Password if you need to reset your credentials.',
+        });
+      }
+
+      const requestRecord = await repo.createAccessRequest({
+        fullName,
+        email,
+        phone,
+        department,
+        requestedRole: safeRequestedRole,
+        notes,
+      });
+
+      return res.status(201).json({
+        success: true,
+        request: requestRecord,
+        message:
+          'Your staff access request has been submitted for Administrator approval. Once approved and provisioned, you will receive sign-in access.',
+      });
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to submit staff access request.');
+    }
+  });
+
+  app.get('/api/auth/access-requests', async (req: Request, res: Response) => {
+    try {
+      const repo = await getRepository();
+      const currentUser = await resolveRequestUser(req, repo);
+      if (!currentUser) {
+        return res.status(401).json({ success: false, error: 'Authentication required.' });
+      }
+      if (
+        currentUser.role !== 'admin' &&
+        !(await repo.checkPermission(currentUser, 'staff:create')) &&
+        !(await repo.checkPermission(currentUser, 'staff:view'))
+      ) {
+        return res.status(403).json({
+          success: false,
+          error: 'Only authorized administrators can review staff access requests.',
+        });
+      }
+      const requests = await repo.getAccessRequests();
+      res.json({ success: true, requests });
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to load staff access requests.');
+    }
+  });
+
+  app.post('/api/auth/access-requests/:id/approve', async (req: Request, res: Response) => {
+    try {
+      const repo = await getRepository();
+      const currentUser = await resolveRequestUser(req, repo);
+      if (!currentUser) {
+        return res.status(401).json({ success: false, error: 'Authentication required.' });
+      }
+      if (currentUser.role !== 'admin' && !(await repo.checkPermission(currentUser, 'staff:create'))) {
+        return res.status(403).json({
+          success: false,
+          error: 'Only administrators can approve staff access requests.',
+        });
+      }
+      const updated = await repo.resolveAccessRequest(
+        currentUser,
+        req.params.id,
+        'approved',
+        String(req.body?.note || '')
+      );
+      res.json({ success: true, request: updated });
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to approve access request.');
+    }
+  });
+
+  app.post('/api/auth/access-requests/:id/decline', async (req: Request, res: Response) => {
+    try {
+      const repo = await getRepository();
+      const currentUser = await resolveRequestUser(req, repo);
+      if (!currentUser) {
+        return res.status(401).json({ success: false, error: 'Authentication required.' });
+      }
+      if (currentUser.role !== 'admin' && !(await repo.checkPermission(currentUser, 'staff:create'))) {
+        return res.status(403).json({
+          success: false,
+          error: 'Only administrators can decline staff access requests.',
+        });
+      }
+      const updated = await repo.resolveAccessRequest(
+        currentUser,
+        req.params.id,
+        'declined',
+        String(req.body?.note || '')
+      );
+      res.json({ success: true, request: updated, message: 'Staff access request declined.' });
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to decline access request.');
     }
   });
 
@@ -176,9 +462,12 @@ async function startServer() {
         if (!currentUser) {
           return res.status(401).json({ success: false, error: 'Authentication required.' });
         }
+        if (currentUser.role !== 'admin' && !(await repo.checkPermission(currentUser, 'staff:view'))) {
+          return res.json({ success: true, users: [sanitizeUserForApi(currentUser)] });
+        }
       }
       const users = await repo.getUsers();
-      res.json({ success: true, users });
+      res.json({ success: true, users: users.map(sanitizeUserForApi) });
     } catch (err) {
       handleRouteError(res, err, 'Failed to fetch staff users.');
     }
@@ -188,42 +477,294 @@ async function startServer() {
     try {
       const repo = await getRepository();
       const currentUser = await resolveRequestUser(req, repo);
-      if (!currentUser || (currentUser.role !== 'admin' && !(await repo.checkPermission(currentUser, 'staff:create')))) {
+      if (!currentUser) {
+        return res.status(401).json({ success: false, error: 'Authentication required.' });
+      }
+      if (currentUser.role !== 'admin' && !(await repo.checkPermission(currentUser, 'staff:create'))) {
         return res.status(403).json({ success: false, error: 'Only administrators can create staff accounts.' });
       }
 
-      const { name, email, role, phone, password, sendInvite } = req.body;
-      let authUserId: string | undefined;
+      const {
+        name,
+        email,
+        phone,
+        department,
+        password,
+        sendInvite,
+        customPermissions,
+        accessRequestId,
+        inviteRedirectTo,
+      } = req.body || {};
+      const cleanName = String(name || '').trim();
+      const requestedRole = String(req.body?.role || 'staff').trim() || 'staff';
+      if (requestedRole.toLowerCase() === 'admin' && currentUser.role !== 'admin') {
+        return res.status(403).json({ success: false, error: 'Only an Administrator can provision Administrator accounts.' });
+      }
 
-      const adminClient = getSupabaseAdmin();
-      if (adminClient && email) {
-        if (password && String(password).length >= 8) {
-          const { data, error } = await adminClient.auth.admin.createUser({
-            email: String(email).trim().toLowerCase(),
-            password: String(password),
-            email_confirm: true,
-            user_metadata: { name, role },
+      if (cleanName.length < 2 || cleanName.length > 120) {
+        return res.status(400).json({ success: false, error: 'Staff full name must be between 2 and 120 characters.' });
+      }
+
+      const normalizedEmail = String(email || '').trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+        return res.status(400).json({ success: false, error: 'Enter a valid staff email address.' });
+      }
+
+      // Check for existing staff profile BEFORE provisioning Supabase Auth to prevent duplicate profiles
+      const existingUsers = await repo.getUsers();
+      if (existingUsers.some((u) => String(u.email || '').trim().toLowerCase() === normalizedEmail)) {
+        return res.status(409).json({
+          success: false,
+          error:
+            'A staff profile with this email already exists. Use "Provision Login" on the existing profile instead of creating a duplicate.',
+        });
+      }
+
+      if (password !== undefined && password !== '') {
+        const pwd = String(password);
+        if (pwd.length < 8 || pwd.length > 128 || !/[A-Za-z]/.test(pwd) || !/\d/.test(pwd)) {
+          return res.status(400).json({
+            success: false,
+            error: 'Password must be at least 8 characters and include both letters and numbers.',
           });
-          if (error && !error.message.toLowerCase().includes('already')) {
-            throw new AppError(`Supabase Auth provisioning failed: ${error.message}`, 400);
-          }
-          authUserId = data?.user?.id;
-        } else if (sendInvite) {
-          const { data, error } = await adminClient.auth.admin.inviteUserByEmail(
-            String(email).trim().toLowerCase(),
-            { data: { name, role } }
-          );
-          if (error && !error.message.toLowerCase().includes('already')) {
-            throw new AppError(`Supabase Auth invite failed: ${error.message}`, 400);
-          }
-          authUserId = data?.user?.id;
         }
       }
 
-      const newUser = await repo.createUser(currentUser, { name, email, role, phone, authUserId });
-      res.json({ success: true, user: newUser });
+      let authUserId: string | undefined;
+      let createdNewAuthUser = false;
+
+      const adminClient = getSupabaseAdmin();
+      if (adminClient && normalizedEmail) {
+        if (password && String(password).length >= 8) {
+          const { data, error } = await adminClient.auth.admin.createUser({
+            email: normalizedEmail,
+            password: String(password),
+            email_confirm: true,
+            user_metadata: { name: cleanName, full_name: cleanName, role: requestedRole },
+            app_metadata: { role: requestedRole },
+          });
+          if (error) {
+            if (error.message.toLowerCase().includes('already') || (error as any).status === 422) {
+              const { data: listed } = await adminClient.auth.admin.listUsers({ page: 1, perPage: 200 });
+              const existingAuth = (listed?.users || []).find(
+                (u) => (u.email || '').trim().toLowerCase() === normalizedEmail
+              );
+              authUserId = existingAuth?.id;
+              if (authUserId) {
+                await adminClient.auth.admin.updateUserById(authUserId, {
+                  password: String(password),
+                  email_confirm: true,
+                  user_metadata: { name: cleanName, full_name: cleanName, role: requestedRole },
+                  app_metadata: { role: requestedRole },
+                }).catch(() => {});
+              }
+            } else {
+              throw new AppError(`Supabase Auth provisioning failed: ${error.message}`, 400);
+            }
+          } else {
+            authUserId = data?.user?.id;
+            createdNewAuthUser = Boolean(authUserId);
+          }
+        } else if (sendInvite) {
+          const safeRedirect =
+            typeof inviteRedirectTo === 'string' && /^https?:\/\//i.test(inviteRedirectTo)
+              ? inviteRedirectTo
+              : undefined;
+          const { data, error } = await adminClient.auth.admin.inviteUserByEmail(
+            normalizedEmail,
+            {
+              data: { name: cleanName, full_name: cleanName, role: requestedRole },
+              ...(safeRedirect ? { redirectTo: safeRedirect } : {}),
+            }
+          );
+          if (error) {
+            if (error.message.toLowerCase().includes('already')) {
+              const { data: listed } = await adminClient.auth.admin.listUsers({ page: 1, perPage: 200 });
+              const existingAuth = (listed?.users || []).find(
+                (u) => (u.email || '').trim().toLowerCase() === normalizedEmail
+              );
+              authUserId = existingAuth?.id;
+            } else {
+              throw new AppError(`Supabase Auth invite failed: ${error.message}`, 400);
+            }
+          } else {
+            authUserId = data?.user?.id;
+            createdNewAuthUser = Boolean(authUserId);
+          }
+        }
+      }
+
+      try {
+        const newUser = await repo.createUser(currentUser, {
+          name: cleanName,
+          email: normalizedEmail,
+          role: requestedRole,
+          phone,
+          department,
+          customPermissions,
+          authUserId,
+        });
+        if (accessRequestId) {
+          await repo
+            .resolveAccessRequest(currentUser, String(accessRequestId), 'approved', 'Provisioned staff account')
+            .catch(() => {});
+        }
+        res.status(201).json({
+          success: true,
+          user: sanitizeUserForApi(newUser),
+          message: sendInvite
+            ? `Staff profile created and Supabase onboarding invite sent to ${normalizedEmail}.`
+            : authUserId
+            ? `Staff account and Supabase login provisioned for ${cleanName}.`
+            : `Staff profile created for ${cleanName}.`,
+        });
+      } catch (dbErr) {
+        if (adminClient && createdNewAuthUser && authUserId) {
+          await adminClient.auth.admin.deleteUser(authUserId).catch(() => {});
+        }
+        throw dbErr;
+      }
     } catch (err) {
       handleRouteError(res, err, 'Failed to create staff account.');
+    }
+  });
+
+  app.post('/api/users/:id/provision-auth', async (req: Request, res: Response) => {
+    try {
+      const repo = await getRepository();
+      const currentUser = await resolveRequestUser(req, repo);
+      if (!currentUser) {
+        return res.status(401).json({ success: false, error: 'Authentication required.' });
+      }
+      const canProvision =
+        currentUser.role === 'admin' ||
+        ((await repo.checkPermission(currentUser, 'staff:create')) &&
+          (await repo.checkPermission(currentUser, 'staff:edit')));
+      if (!canProvision) {
+        return res.status(403).json({
+          success: false,
+          error: 'Insufficient permissions: only administrators can provision staff authentication credentials.',
+        });
+      }
+
+      const allUsers = await repo.getUsers();
+      const targetUser = allUsers.find((u) => u.id === req.params.id);
+      if (!targetUser) {
+        return res.status(404).json({ success: false, error: 'Staff profile not found.' });
+      }
+      if (targetUser.role === 'admin' && currentUser.role !== 'admin') {
+        return res.status(403).json({
+          success: false,
+          error: 'Only an Administrator can manage authentication for Administrator accounts.',
+        });
+      }
+
+      const { password, sendInvite, inviteRedirectTo } = req.body || {};
+      const cleanEmail = String(targetUser.email || '').trim().toLowerCase();
+      if (!cleanEmail) {
+        return res.status(400).json({ success: false, error: 'Staff profile does not have a valid email address.' });
+      }
+
+      const hasPassword = typeof password === 'string' && password.length > 0;
+      if (hasPassword) {
+        if (password.length < 8 || password.length > 128 || !/[A-Za-z]/.test(password) || !/\d/.test(password)) {
+          return res.status(400).json({
+            success: false,
+            error: 'Password must be at least 8 characters and include both letters and numbers.',
+          });
+        }
+      } else if (!sendInvite) {
+        return res.status(400).json({
+          success: false,
+          error: 'Provide an initial password (minimum 8 characters with letters and numbers) or choose to send a setup invite email.',
+        });
+      }
+
+      const adminClient = getSupabaseAdmin();
+      if (!adminClient) {
+        return res.status(503).json({
+          success: false,
+          error: 'Supabase Admin authentication is not configured on this server.',
+        });
+      }
+
+      const { data: listed, error: listErr } = await adminClient.auth.admin.listUsers({
+        page: 1,
+        perPage: 200,
+      });
+      if (listErr) {
+        throw new AppError(`Unable to query Supabase Auth directory: ${listErr.message}`, 500);
+      }
+
+      const existingAuth = (listed?.users || []).find(
+        (u) => (u.email || '').trim().toLowerCase() === cleanEmail
+      );
+
+      let authUserId: string | undefined = existingAuth?.id;
+      let createdNewAuth = false;
+
+      if (existingAuth) {
+        if (hasPassword) {
+          const { error: updErr } = await adminClient.auth.admin.updateUserById(existingAuth.id, {
+            password,
+            email_confirm: true,
+            app_metadata: { role: targetUser.role },
+            user_metadata: { name: targetUser.name, full_name: targetUser.name, role: targetUser.role },
+          });
+          if (updErr) {
+            throw new AppError(`Failed to update staff password in Supabase Auth: ${updErr.message}`, 400);
+          }
+        }
+      } else if (hasPassword) {
+        const { data, error: createErr } = await adminClient.auth.admin.createUser({
+          email: cleanEmail,
+          password,
+          email_confirm: true,
+          user_metadata: { name: targetUser.name, full_name: targetUser.name, role: targetUser.role },
+          app_metadata: { role: targetUser.role },
+        });
+        if (createErr || !data?.user?.id) {
+          throw new AppError(`Failed to provision Supabase Auth account: ${createErr?.message || 'Unknown error'}`, 400);
+        }
+        authUserId = data.user.id;
+        createdNewAuth = true;
+      } else if (sendInvite) {
+        const redirectTo =
+          typeof inviteRedirectTo === 'string' && inviteRedirectTo.startsWith('http')
+            ? inviteRedirectTo
+            : undefined;
+        const { data, error: invErr } = await adminClient.auth.admin.inviteUserByEmail(cleanEmail, {
+          data: { name: targetUser.name, full_name: targetUser.name, role: targetUser.role },
+          ...(redirectTo ? { redirectTo } : {}),
+        });
+        if (invErr || !data?.user?.id) {
+          throw new AppError(`Failed to send Supabase Auth invite: ${invErr?.message || 'Unknown error'}`, 400);
+        }
+        authUserId = data.user.id;
+        createdNewAuth = true;
+      }
+
+      if (!authUserId) {
+        throw new AppError('Unable to resolve verified Supabase Auth UUID for staff member.', 500);
+      }
+
+      try {
+        const updatedUser = await repo.provisionStaffAuthLink(currentUser, targetUser.id, authUserId);
+        return res.json({
+          success: true,
+          user: sanitizeUserForApi(updatedUser),
+          message: sendInvite && !hasPassword
+            ? `Password setup invite sent and linked to ${targetUser.name}.`
+            : `Login credentials provisioned and linked to ${targetUser.name}.`,
+        });
+      } catch (dbErr) {
+        if (createdNewAuth) {
+          await adminClient.auth.admin.deleteUser(authUserId).catch(() => {});
+        }
+        throw dbErr;
+      }
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to provision staff authentication.');
     }
   });
 
@@ -231,11 +772,85 @@ async function startServer() {
     try {
       const repo = await getRepository();
       const currentUser = await resolveRequestUser(req, repo);
-      if (!currentUser || (currentUser.role !== 'admin' && !(await repo.checkPermission(currentUser, 'staff:edit')))) {
+      if (!currentUser) {
+        return res.status(401).json({ success: false, error: 'Authentication required.' });
+      }
+      if (currentUser.role !== 'admin' && !(await repo.checkPermission(currentUser, 'staff:edit'))) {
         return res.status(403).json({ success: false, error: 'Only administrators can edit user accounts.' });
       }
-      const user = await repo.updateUser(currentUser, req.params.id, req.body);
-      res.json({ success: true, user });
+
+      const allUsers = await repo.getUsers();
+      const targetUser = allUsers.find((u) => u.id === req.params.id || u.profileUuid === req.params.id);
+      if (!targetUser) {
+        return res.status(404).json({ success: false, error: 'Staff account not found.' });
+      }
+      if (targetUser.role === 'admin' && currentUser.role !== 'admin') {
+        return res.status(403).json({
+          success: false,
+          error: 'Only an Administrator can modify Administrator accounts.',
+        });
+      }
+
+      const incomingRole =
+        req.body?.role !== undefined ? String(req.body.role).trim().toLowerCase() : undefined;
+      if (incomingRole === 'admin' && currentUser.role !== 'admin') {
+        return res.status(403).json({ success: false, error: 'Only an Administrator can assign the Administrator role.' });
+      }
+      if (
+        (incomingRole && incomingRole !== targetUser.role.toLowerCase()) ||
+        req.body?.customPermissions !== undefined
+      ) {
+        if (currentUser.role !== 'admin' && !(await repo.checkPermission(currentUser, 'staff:assign_roles'))) {
+          return res.status(403).json({
+            success: false,
+            error: 'Insufficient permissions to modify staff roles or custom permissions.',
+          });
+        }
+      }
+
+      const incomingEmail =
+        req.body?.email !== undefined ? String(req.body.email).trim().toLowerCase() : undefined;
+      if (incomingEmail !== undefined) {
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(incomingEmail)) {
+          return res.status(400).json({ success: false, error: 'Please enter a valid staff email address.' });
+        }
+        const duplicateUser = allUsers.find(
+          (u) => u.id !== targetUser.id && String(u.email || '').trim().toLowerCase() === incomingEmail
+        );
+        if (duplicateUser) {
+          return res.status(409).json({
+            success: false,
+            error: 'Another staff account already uses this email address.',
+          });
+        }
+      }
+
+      const incomingName =
+        req.body?.name !== undefined ? String(req.body.name).trim() || targetUser.name : targetUser.name;
+      const nextEmail = incomingEmail ?? String(targetUser.email || '').trim().toLowerCase();
+      const nextRole = incomingRole || targetUser.role;
+
+      const emailChanged = nextEmail !== String(targetUser.email || '').trim().toLowerCase();
+      const identityChanged =
+        emailChanged || incomingName !== targetUser.name || nextRole !== targetUser.role;
+
+      const adminClient = getSupabaseAdmin();
+      if (adminClient && targetUser.authUserId && identityChanged) {
+        const { error: authSyncErr } = await adminClient.auth.admin.updateUserById(targetUser.authUserId, {
+          ...(emailChanged ? { email: nextEmail, email_confirm: true } : {}),
+          user_metadata: { name: incomingName, full_name: incomingName, role: nextRole },
+          app_metadata: { role: nextRole },
+        });
+        if (authSyncErr) {
+          throw new AppError(`Failed to sync staff login credentials: ${authSyncErr.message}`, 400);
+        }
+      }
+
+      const user = await repo.updateUser(currentUser, req.params.id, {
+        ...req.body,
+        ...(incomingEmail !== undefined ? { email: incomingEmail } : {}),
+      });
+      res.json({ success: true, user: sanitizeUserForApi(user) });
     } catch (err) {
       handleRouteError(res, err, 'Failed to update staff account.');
     }
@@ -439,10 +1054,8 @@ async function startServer() {
   app.get('/api/attachments', async (req: Request, res: Response) => {
     try {
       const repo = await getRepository();
-      if (isStrictSupabaseAuthActive()) {
-        const currentUser = await resolveRequestUser(req, repo);
-        if (!currentUser) return res.status(401).json({ success: false, error: 'Authentication required.' });
-      }
+      const currentUser = await resolveRequestUser(req, repo);
+      if (!currentUser) return res.status(401).json({ success: false, error: 'Authentication required.' });
       const attachments = await repo.getAttachments(
         req.query.entityType as string | undefined,
         req.query.entityId as string | undefined
@@ -452,6 +1065,14 @@ async function startServer() {
       handleRouteError(res, err, 'Failed to load attachments.');
     }
   });
+
+  const ALLOWED_ATTACHMENT_BUCKETS = new Set([
+    'company-assets',
+    'staff-avatars',
+    'receipt-attachments',
+    'financial-documents',
+  ]);
+  const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 
   app.post('/api/attachments', async (req: Request, res: Response) => {
     try {
@@ -464,10 +1085,25 @@ async function startServer() {
       if (!bucket || !fileName || !contentType || !base64Data || !entityType || !entityId) {
         return res.status(400).json({ success: false, error: 'Missing required file upload metadata.' });
       }
+      if (!ALLOWED_ATTACHMENT_BUCKETS.has(String(bucket))) {
+        return res.status(400).json({ success: false, error: 'Invalid storage bucket specified.' });
+      }
+      if (
+        bucket === 'company-assets' &&
+        currentUser.role !== 'admin' &&
+        !(await repo.checkPermission(currentUser, 'settings:edit_company'))
+      ) {
+        return res.status(403).json({ success: false, error: 'Insufficient permissions to upload company assets.' });
+      }
       const rawBase64 = String(base64Data).includes(',') ? String(base64Data).split(',')[1] : String(base64Data);
       const buffer = Buffer.from(rawBase64, 'base64');
+      if (buffer.byteLength <= 0 || buffer.byteLength > MAX_ATTACHMENT_BYTES) {
+        return res.status(400).json({ success: false, error: 'Attachment file must be between 1 byte and 10 MB.' });
+      }
       const safeFileName = String(fileName).replace(/[^a-zA-Z0-9._-]/g, '_');
-      const storagePath = `${entityType}/${entityId}/${Date.now()}-${safeFileName}`;
+      const safeEntityType = String(entityType).replace(/[^a-zA-Z0-9_-]/g, '_');
+      const safeEntityId = String(entityId).replace(/[^a-zA-Z0-9_-]/g, '_');
+      const storagePath = `${safeEntityType}/${safeEntityId}/${Date.now()}-${safeFileName}`;
 
       const uploaded = await uploadFileToSupabaseStorage({
         bucket,
@@ -600,8 +1236,13 @@ async function startServer() {
     try {
       const repo = await getRepository();
       const currentUser = await resolveRequestUser(req, repo);
-      if (!currentUser || currentUser.role === 'staff' || currentUser.role === 'internal_auditor') {
-        return res.status(403).json({ success: false, error: 'Staff members cannot add catalogue items.' });
+      const canManageCatalogue =
+        currentUser &&
+        (currentUser.role === 'admin' ||
+          (await repo.checkPermission(currentUser, 'orders:manage')) ||
+          (await repo.checkPermission(currentUser, 'settings:edit_company')));
+      if (!canManageCatalogue) {
+        return res.status(403).json({ success: false, error: 'Not authorized to add catalogue items.' });
       }
       const product = await repo.createProduct(currentUser, req.body);
       res.json({ success: true, product });
@@ -614,8 +1255,13 @@ async function startServer() {
     try {
       const repo = await getRepository();
       const currentUser = await resolveRequestUser(req, repo);
-      if (!currentUser || currentUser.role === 'staff' || currentUser.role === 'internal_auditor') {
-        return res.status(403).json({ success: false, error: 'Staff cannot modify catalogue items.' });
+      const canManageCatalogue =
+        currentUser &&
+        (currentUser.role === 'admin' ||
+          (await repo.checkPermission(currentUser, 'orders:manage')) ||
+          (await repo.checkPermission(currentUser, 'settings:edit_company')));
+      if (!canManageCatalogue) {
+        return res.status(403).json({ success: false, error: 'Not authorized to modify catalogue items.' });
       }
       const product = await repo.updateProduct(currentUser, req.params.id, req.body);
       res.json({ success: true, product });
@@ -741,9 +1387,31 @@ async function startServer() {
         payment: result.payment,
         receipt: result.receipt,
         transaction: result.transaction,
+        cachedDuplicate: Boolean(result.cachedDuplicate),
       });
     } catch (err) {
       handleRouteError(res, err, 'Failed to record payment.');
+    }
+  });
+
+  app.post('/api/receipts/generate', async (req: Request, res: Response) => {
+    try {
+      const repo = await getRepository();
+      const currentUser = await resolveRequestUser(req, repo);
+      if (!currentUser || !(await repo.checkPermission(currentUser, 'receipts:create'))) {
+        return res.status(403).json({ success: false, error: 'Not authorized to issue official receipts.' });
+      }
+      const result = await repo.generateReceiptForPayment(currentUser, {
+        paymentId: req.body?.paymentId,
+        notes: req.body?.notes,
+      });
+      res.status(201).json({
+        success: true,
+        receipt: result.receipt,
+        payment: result.payment,
+      });
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to generate official receipt.');
     }
   });
 
@@ -964,8 +1632,11 @@ async function startServer() {
 
       const repo = await getRepository();
       const currentUser = await resolveRequestUser(req, repo);
-      if (isStrictSupabaseAuthActive() && !currentUser) {
+      if (!currentUser) {
         return res.status(401).json({ success: false, error: 'Authentication required.' });
+      }
+      if (!(await repo.checkPermission(currentUser, 'dashboard:view'))) {
+        return res.status(403).json({ success: false, error: 'Not authorized to access the business assistant.' });
       }
 
       const { settings, transactions, customers, products, receipts } = await repo.getAiGroundingData();
@@ -1025,105 +1696,100 @@ async function startServer() {
         .join('\n');
 
       const customerOverviewText = `Total Customers: ${totalCustomers}, Active with Balance Due: ${customersWithBalances.length}`;
-      const courseOverviewText = trainingCourses.map((c) => `  - ${c.name} (${c.currency} ${c.unitPrice})`).join('\n');
+      const historyTurns = Array.isArray(history)
+        ? history
+            .filter((h: any) => h?.role && typeof h.text === 'string' && h.text.trim())
+            .slice(-6)
+            .map((h: any) => ({ role: String(h.role), text: String(h.text) }))
+        : [];
+      const classifiedIntent = classifyAssistantIntent(message, historyTurns);
+      const systemInstruction = buildGroundedAiSystemInstruction({
+        intent: classifiedIntent,
+        products: products.map((p: any) => ({
+          name: p.name,
+          category: p.category,
+          currency: p.currency || 'GHS',
+          unitPrice: Number(p.unitPrice || 0),
+          description: p.description,
+        })),
+        currencyBreakdownText,
+        customerOverviewText,
+        statusCounts,
+        receiptsCount: receipts.length,
+        recentTransactions,
+        operatorName: currentUser?.name || 'Operator',
+        operatorRole: currentUser?.role || 'staff',
+        dataSourceMode: repo.getMode(),
+      });
 
-      const systemInstruction = `You are the official D.A ROYAL XPRESS AI BUSINESS ASSISTANT.
-You provide intelligent financial analytics, transaction insights, customer ledger reviews, and operational guidance for D.A ROYAL XPRESS.
-
-SYSTEM IDENTITY & DIRECTIVES:
-- Company Name: D.A ROYAL XPRESS
-- Tagline: DESIGN • BRAND • PRINT • INNOVATE
-- Motto: Learn • Build • Innovate
-- Corporate Statement: Empowering Minds Through Technology, Innovation, and Practical Digital Skills.
-- Founder & Lead AI Trainer: Amponsah Dennis, MIT
-- Location: Accra – Abeka, Greater Accra Region, Ghana
-- Official Website: https://d-a-royal-xpress-technology-innovation-96646078177.europe-west2.run.app
-- Strict Domain Prohibition: NEVER mention, display, or reference "www.daroyalenterprise.com".
-- Phone Contacts: +233 245 929 496, +233 241 327 771
-- Official Emails: amponsahd9@gmail.com, daroyalxpressgh@gmail.com
-
-STRICT FINANCIAL AND OPERATIONAL RULES:
-1. READ-ONLY SAFETY: You are an analytical assistant. You CANNOT create, update, or delete transactions, customers, receipts, or users directly.
-2. STRICT CURRENCY SEGREGATION: NEVER combine or sum different currencies (e.g. GHS + USD). Always report each currency independently.
-3. GROUNDED DATABASE RECORDS: Use the real-time business facts provided below.
-4. TONE: Professional, executive, helpful, and concise.
-
-REAL-TIME SYSTEM GROUNDING DATA (Source: ${repo.getMode()}):
-- Segregated Currency Ledgers:
-${currencyBreakdownText || '  - No transactions recorded yet.'}
-- Customer Ledger Summary: ${customerOverviewText}
-- Transaction Status Counts: Paid in Full: ${statusCounts.paid || 0}, Partial Payments: ${statusCounts['partially paid'] || 0}, Unpaid: ${statusCounts.unpaid || 0}
-- Total Receipts Issued: ${receipts.length}
-- Official Training Masterclasses in Catalogue:
-${courseOverviewText}
-- Recent Transactions Sample:
-${JSON.stringify(recentTransactions, null, 2)}
-- Current Requesting User: ${currentUser?.name || 'Operator'} (${currentUser?.role || 'staff'})
-`;
-
-      let aiReply = '';
       const apiKey = process.env.GEMINI_API_KEY;
+      if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+        return res.status(503).json({
+          success: false,
+          error: 'Gemini API key is not configured. Please verify GEMINI_API_KEY in Settings > Secrets.',
+        });
+      }
 
-      if (apiKey && apiKey !== 'MY_GEMINI_API_KEY') {
-        try {
-          const ai = new GoogleGenAI({ apiKey });
-          const contents: any[] = [];
-          if (Array.isArray(history)) {
-            for (const h of history.slice(-6)) {
-              if (h.role && h.text) {
-                contents.push({
-                  role: h.role === 'model' ? 'model' : 'user',
-                  parts: [{ text: h.text }],
-                });
-              }
-            }
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
+
+      const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+      if (Array.isArray(history)) {
+        for (const h of history.slice(-6)) {
+          if (h?.role && typeof h.text === 'string' && h.text.trim()) {
+            contents.push({
+              role: h.role === 'model' ? 'model' : 'user',
+              parts: [{ text: h.text }],
+            });
           }
-          contents.push({ role: 'user', parts: [{ text: message }] });
-
-          const response = await ai.models.generateContent({
-            model: 'gemini-2.5-flash',
-            contents,
-            config: { systemInstruction, temperature: 0.2 },
-          });
-          aiReply = response.text || '';
-        } catch (apiError: any) {
-          console.warn('Gemini API call failed or quota reached, using local business reasoning:', apiError?.message);
         }
+      }
+      contents.push({ role: 'user', parts: [{ text: message }] });
+
+      const activeModel = 'gemini-4-hydrogen';
+      let aiReply = '';
+      try {
+        const response = await ai.models.generateContent({
+          model: activeModel,
+          contents,
+          config: { systemInstruction },
+        });
+        aiReply = (response.text || '').trim();
+      } catch (apiError: any) {
+        const rawMsg = String(apiError?.message || 'Gemini API request failed.');
+        const statusCode =
+          typeof apiError?.status === 'number' && apiError.status >= 400 && apiError.status < 600
+            ? apiError.status
+            : 502;
+        let userFriendlyError = rawMsg;
+        if (statusCode === 400 || statusCode === 403 || rawMsg.includes('API_KEY_INVALID') || rawMsg.includes('PERMISSION_DENIED')) {
+          userFriendlyError = 'Gemini API authorization failed. Please check your GEMINI_API_KEY in Settings > Secrets.';
+        } else if (statusCode === 429 || rawMsg.includes('RESOURCE_EXHAUSTED')) {
+          userFriendlyError = 'Gemini API rate limit or quota exceeded. Please try again shortly or verify your billing key in Settings > Secrets.';
+        }
+        return res.status(statusCode).json({
+          success: false,
+          error: userFriendlyError,
+        });
       }
 
       if (!aiReply) {
-        const lower = message.toLowerCase();
-        if (lower.includes('balance') || lower.includes('revenue') || lower.includes('total') || lower.includes('money') || lower.includes('financial')) {
-          aiReply = `**D.A ROYAL XPRESS Financial Overview (Segregated by Currency):**\n\n` +
-            (currencyBreakdownText || 'No recorded transactions yet.') +
-            `\n\n**Order Pipeline Status:**\n- Fully Settled: ${statusCounts.paid || 0}\n- Partial Payments: ${statusCounts['partially paid'] || 0}\n- Unpaid: ${statusCounts.unpaid || 0}\n\n*All currency values are strictly segregated per financial audit requirements.*`;
-        } else if (lower.includes('course') || lower.includes('masterclass') || lower.includes('training') || lower.includes('ai')) {
-          aiReply = `**D.A ROYAL XPRESS Official AI & Technology Training Masterclasses:**\n\n` +
-            courseOverviewText +
-            `\n\nLead AI Trainer: Amponsah Dennis, MIT.\nTo issue a receipt for any participant, select the course level in the receipt creator.`;
-        } else if (lower.includes('customer') || lower.includes('client') || lower.includes('debt') || lower.includes('who owes')) {
-          const oweList = customersWithBalances
-            .map((c) => `- **${c.name}**: Due GHS ${Number(c.outstandingBalance ?? c.balanceDue ?? 0).toFixed(2)} (${c.phone || 'No phone'})`)
-            .join('\n');
-          aiReply = `**Customer Ledger Status:**\n- Total Registered Customers: ${totalCustomers}\n- Customers with Outstanding Balance: ${customersWithBalances.length}\n\n` +
-            (oweList ? `**Outstanding Accounts:**\n${oweList}` : 'All active customers are currently settled in full.');
-        } else if (lower.includes('contact') || lower.includes('founder') || lower.includes('address') || lower.includes('location')) {
-          aiReply = `Here are the official contact details for **D.A ROYAL XPRESS**:\n\n` +
-            `**Location:** Accra – Abeka, Ghana.\n\n` +
-            `**Phone/WhatsApp:**\n+233 245 929 496\n+233 241 327 771\n\n` +
-            `**Email:**\namponsahd9@gmail.com\ndaroyalxpressgh@gmail.com\n\n` +
-            `**Official Website:**\nhttps://d-a-royal-xpress-technology-innovation-96646078177.europe-west2.run.app\n\n` +
-            `**DESIGN • BRAND • PRINT • INNOVATE**\n\n` +
-            `*Learn • Build • Innovate.*`;
-        } else {
-          aiReply = `Welcome to D.A ROYAL XPRESS AI Business Assistant.\n\nHere is your current operational snapshot:\n- **Total Customers:** ${totalCustomers} registered\n- **Recent Orders:** ${transactions.length} service records\n- **Receipts Issued:** ${receipts.length} verified receipts\n\n**Currencies Active:**\n${currencyBreakdownText || 'No transactions yet.'}\n\nHow can I help you analyze receipts, customer ledgers, masterclass enrollments, or financial reports today?`;
-        }
+        return res.status(502).json({
+          success: false,
+          error: 'Gemini API returned an empty response. Please try rephrasing your request.',
+        });
       }
 
       res.json({
         success: true,
         reply: aiReply,
-        model: apiKey && apiKey !== 'MY_GEMINI_API_KEY' ? 'gemini-2.5-flash' : 'darx-business-analytics',
+        model: activeModel,
         timestamp: new Date().toISOString(),
       });
     } catch (err: any) {
@@ -1357,7 +2023,7 @@ ${JSON.stringify(recentTransactions, null, 2)}
       server: {
         middlewareMode: true,
         hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
-        ws: { server: httpServer },
+        ws: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
       },
       appType: 'spa',
     });
@@ -1384,6 +2050,25 @@ ${JSON.stringify(recentTransactions, null, 2)}
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`D.A ROYAL XPRESS server running on port ${PORT}`);
     console.log(`Official website: ${INITIAL_COMPANY_SETTINGS.website}`);
+    if (isPostgresConfigured()) {
+      getRepository()
+        .then(async (repo) => {
+          const pool = getPgPool();
+          if (repo.getMode() === 'postgres' && pool) {
+            const { inventoryPath } = await createLiveDatabaseBackupAndInventory(pool);
+            console.log(`[Backup] Live PostgreSQL inventory & backup verified (${path.basename(inventoryPath)}).`);
+            const cleanup = await cleanupVerifiedTestRecords(pool);
+            if (!cleanup.alreadyCleaned) {
+              console.log(
+                `[Cleanup] Removed QA test records (${cleanup.deleted.customers} customers, ${cleanup.deleted.products_services} products, ${cleanup.deleted.transactions} transactions, ${cleanup.deleted.payments} payments, ${cleanup.deleted.receipts} receipts, ${cleanup.deleted.notification_logs} delivery logs). Next receipt seq: ${cleanup.nextReceiptSequence}.`
+              );
+            }
+          }
+        })
+        .catch((err) => {
+          console.warn('[Backup] Startup PostgreSQL maintenance warning:', err?.message || err);
+        });
+    }
   });
 }
 

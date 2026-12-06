@@ -46,9 +46,19 @@ const INITIAL_WELCOME_MESSAGE: ChatMessage = {
 
 const SUGGESTED_QUESTIONS = [
   {
-    icon: Phone,
-    label: 'Official Contact & Location',
-    prompt: 'What are the official contact numbers, email, location, and official website for D.A ROYAL XPRESS?',
+    icon: GraduationCap,
+    label: 'Master AI Tools & Platforms',
+    prompt: 'Tell me about Master AI Tools and Platforms.',
+  },
+  {
+    icon: Sparkles,
+    label: 'Compare AI Training Courses',
+    prompt: 'What is the difference between Master AI Tools and Platforms and AI Mobile App Masterclass?',
+  },
+  {
+    icon: Bot,
+    label: 'Company Services',
+    prompt: 'What services does the company offer?',
   },
   {
     icon: TrendingUp,
@@ -61,14 +71,9 @@ const SUGGESTED_QUESTIONS = [
     prompt: 'Which customers have outstanding balances and what are their debt amounts?',
   },
   {
-    icon: GraduationCap,
-    label: 'Masterclass Course Catalogue',
-    prompt: 'List the available levels for AI Mobile Apps Masterclass and Master AI Tools & Platforms.',
-  },
-  {
-    icon: FileSpreadsheet,
-    label: 'Recent Service Orders',
-    prompt: 'Summarize the most recent service orders and their current payment status.',
+    icon: Phone,
+    label: 'Official Contact Details',
+    prompt: 'How can I contact the company?',
   },
 ];
 
@@ -137,37 +142,34 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
     const newHistory = [...messages, userMsg];
     setMessages(newHistory);
 
-    // =========================================================================
-    // STEP 1: Check Standalone Company Knowledge Base
-    // Ordinary company questions (contacts, location, website, motto, courses)
-    // are answered immediately without requiring access to the financial analytics server!
-    // =========================================================================
-    if (isCompanyKnowledgeQuery(text)) {
-      const knowledgeResponse = getCompanyKnowledgeResponse(text);
-      if (knowledgeResponse) {
-        const assistantKnowledgeMsg: ChatMessage = {
+    const historyPayload = newHistory.slice(-8).map((m) => ({
+      role: m.role === 'user' ? ('user' as const) : ('model' as const),
+      text: m.content,
+    }));
+
+    // Offline-only fallback for static categories (A, B, C) when browser has no connectivity
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.onLine === false &&
+      isCompanyKnowledgeQuery(text, historyPayload)
+    ) {
+      const offlineKnowledgeResponse = getCompanyKnowledgeResponse(text, historyPayload);
+      if (offlineKnowledgeResponse) {
+        const assistantOfflineMsg: ChatMessage = {
           id: `msg_a_${Date.now()}`,
           role: 'assistant',
-          content: knowledgeResponse,
+          content: offlineKnowledgeResponse,
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          model: 'Company Knowledge Profile',
+          model: 'Offline Knowledge Base',
         };
-        setMessages((prev) => [...prev, assistantKnowledgeMsg]);
+        setMessages((prev) => [...prev, assistantOfflineMsg]);
         return;
       }
     }
 
-    // =========================================================================
-    // STEP 2: Query Live Business Data (Balances, Orders, Receipts, Ledgers)
-    // =========================================================================
     setIsLoading(true);
 
     try {
-      const historyPayload = newHistory.slice(-8).map((m) => ({
-        role: m.role === 'user' ? ('user' as const) : ('model' as const),
-        text: m.content,
-      }));
-
       const res = await api.sendAIChat({
         message: text,
         history: historyPayload,
@@ -178,35 +180,15 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
         role: 'assistant',
         content: res.reply || 'No response generated.',
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        model: res.model || 'gemini-3.8-flash',
+        model: res.model || 'gemini-4-hydrogen',
       };
 
       setMessages((prev) => [...prev, assistantMsg]);
     } catch (err: any) {
-      console.warn('Live financial analytics query issue:', err);
-
-      // Check if this was a fallback-eligible company question
-      const fallbackKnowledge = getCompanyKnowledgeResponse(text);
-      if (fallbackKnowledge) {
-        const assistantFallbackMsg: ChatMessage = {
-          id: `msg_a_kb_${Date.now()}`,
-          role: 'assistant',
-          content: fallbackKnowledge,
-          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          model: 'Company Knowledge Base',
-        };
-        setMessages((prev) => [...prev, assistantFallbackMsg]);
-      } else {
-        // True live financial record query when analytics server is unreachable
-        const financialOfflineMsg: ChatMessage = {
-          id: `msg_a_fin_${Date.now()}`,
-          role: 'assistant',
-          content: `Live financial analytics are temporarily offline. Your existing stored receipts and transactions remain securely preserved. You can view recorded transactions directly in the **Transactions & Orders** workstation or try again shortly.`,
-          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          model: 'DARX Business Safeguard',
-        };
-        setMessages((prev) => [...prev, financialOfflineMsg]);
-      }
+      console.warn('AI Business Assistant query failed:', err);
+      setErrorMessage(
+        err?.message || 'Failed to get response from the AI Business Assistant. Please try again.'
+      );
     } finally {
       setIsLoading(false);
     }

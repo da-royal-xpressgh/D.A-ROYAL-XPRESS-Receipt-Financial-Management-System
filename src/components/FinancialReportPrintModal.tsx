@@ -1,6 +1,7 @@
 import React, { useState, useRef } from 'react';
 import { CompanySettings, Transaction, Payment, Customer } from '../types';
 import { OFFICIAL_COMPANY_INFO } from '../constants/company';
+import { formatGhanaDate, formatGhanaDateTime, getTodayDateInput } from '../utils/date';
 import { toPng } from 'html-to-image';
 import html2canvas from 'html2canvas';
 import jsPDF from 'jspdf';
@@ -124,7 +125,7 @@ export const FinancialReportPrintModal: React.FC<FinancialReportPrintModalProps>
         heightLeft -= pageHeight;
       }
 
-      const fileName = `DARX_Financial_Report_${currency}_${timeRange}_${new Date().toISOString().slice(0, 10)}.pdf`;
+      const fileName = `DARX_Financial_Report_${currency}_${timeRange}_${getTodayDateInput()}.pdf`;
       pdf.save(fileName);
 
       setStatusMessage('PDF report downloaded successfully.');
@@ -311,7 +312,7 @@ export const FinancialReportPrintModal: React.FC<FinancialReportPrintModalProps>
                   Period: {periodName}
                 </span>
                 <div className="text-[8.5px] text-slate-500 mt-1">
-                  Generated: {new Date().toLocaleDateString()} {new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                  Generated: {formatGhanaDateTime(new Date().toISOString())}
                 </div>
               </div>
             </div>
@@ -394,7 +395,7 @@ export const FinancialReportPrintModal: React.FC<FinancialReportPrintModalProps>
                     .map((t) => (
                       <tr key={t.id} className="hover:bg-slate-50">
                         <td className="py-1 px-2 font-mono font-bold text-slate-900">{t.reference}</td>
-                        <td className="py-1 px-2 text-slate-600">{t.transactionDate || t.createdAt.slice(0, 10)}</td>
+                        <td className="py-1 px-2 text-slate-600">{formatGhanaDate(t.transactionDate || t.createdAt)}</td>
                         <td className="py-1 px-2 text-slate-800 font-medium">{t.customerName}</td>
                         <td className="py-1 px-2 text-slate-600">{t.orderStatus}</td>
                         <td className="py-1 px-2 text-right font-mono font-bold">

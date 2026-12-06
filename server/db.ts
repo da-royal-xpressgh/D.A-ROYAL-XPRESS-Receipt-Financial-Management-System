@@ -12,6 +12,7 @@ import {
   isPostgresConfigured,
   verifyPostgresSchema,
 } from './supabase';
+import { linkPrimaryAdminAccount, runFullSupabaseBootstrap, runSqlMigrations } from './migrate';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -67,6 +68,7 @@ export interface DatabaseSchema {
   deliveryLogs: any[];
   auditLogs: any[];
   attachments?: any[];
+  accessRequests?: StaffAccessRequestRecord[];
 }
 
 export class AppError extends Error {
@@ -75,6 +77,75 @@ export class AppError extends Error {
     super(message);
     this.status = status;
   }
+}
+
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function normalizeEmail(raw: unknown): string {
+  return String(raw || '').trim().toLowerCase();
+}
+
+function assertValidEmail(raw: unknown, fieldLabel = 'Email address'): string {
+  const normalized = normalizeEmail(raw);
+  if (!normalized || !EMAIL_REGEX.test(normalized)) {
+    throw new AppError(`Please provide a valid ${fieldLabel.toLowerCase()}.`, 400);
+  }
+  return normalized;
+}
+
+function normalizeDateOnly(value: unknown, fallback = ''): string {
+  if (value === null || value === undefined || value === '') return fallback;
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? fallback : value.toISOString().slice(0, 10);
+  }
+  const str = String(value).trim();
+  if (!str) return fallback;
+  if (/^\d{4}-\d{2}-\d{2}/.test(str)) {
+    const candidate = str.slice(0, 10);
+    const parsed = new Date(`${candidate}T12:00:00Z`);
+    return Number.isNaN(parsed.getTime()) ? fallback : candidate;
+  }
+  const parsed = new Date(str);
+  if (!Number.isNaN(parsed.getTime())) {
+    return parsed.toISOString().slice(0, 10);
+  }
+  return fallback;
+}
+
+function safeIsoTimestamp(value: unknown, fallbackIso?: string): string {
+  const defaultIso = fallbackIso || new Date().toISOString();
+  if (value === null || value === undefined || value === '') return defaultIso;
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? defaultIso : value.toISOString();
+  }
+  const str = String(value).trim();
+  if (!str) return defaultIso;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
+    const d = new Date(`${str}T12:00:00.000Z`);
+    return Number.isNaN(d.getTime()) ? defaultIso : d.toISOString();
+  }
+  const parsed = new Date(str);
+  if (!Number.isNaN(parsed.getTime())) {
+    return parsed.toISOString();
+  }
+  return defaultIso;
+}
+
+function parseOptionalPaymentTimestamp(rawDate: unknown): string {
+  if (rawDate === null || rawDate === undefined || rawDate === '') {
+    return new Date().toISOString();
+  }
+  const str = String(rawDate).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
+    const d = new Date(`${str}T12:00:00.000Z`);
+    if (Number.isNaN(d.getTime())) throw new AppError('Invalid payment date.', 400);
+    return d.toISOString();
+  }
+  const parsed = new Date(str);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new AppError('Invalid payment date format. Use YYYY-MM-DD.', 400);
+  }
+  return parsed.toISOString();
 }
 
 function getInitialDatabase(): DatabaseSchema {
@@ -146,29 +217,70 @@ export interface RepositoryUser {
   id: string;
   profileUuid?: string;
   authUserId?: string;
+  hasAuthAccount?: boolean;
   name: string;
   email: string;
   role: string;
   phone?: string;
+  department?: string;
   avatar?: string;
   active: boolean;
   customPermissions?: string[];
   createdAt: string;
 }
 
+export interface StaffAccessRequestRecord {
+  id: string;
+  fullName: string;
+  email: string;
+  phone: string;
+  department: string;
+  requestedRole: string;
+  notes: string;
+  status: 'pending' | 'approved' | 'declined';
+  reviewedByName?: string;
+  reviewedAt?: string;
+  reviewNote?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type AuthUserLookupResult =
+  | { status: 'active'; user: RepositoryUser }
+  | { status: 'inactive' }
+  | { status: 'missing' };
+
 export interface DatabaseRepository {
   getMode(): 'postgres' | 'json_fallback';
   findUserById(id: string): Promise<RepositoryUser | null>;
   findUserByAuthIdOrEmail(authUserId: string, email: string): Promise<RepositoryUser | null>;
+  resolveAuthUserStatus(authUserId: string, email: string): Promise<AuthUserLookupResult>;
   getDefaultAdminUser(): Promise<RepositoryUser | null>;
   linkAuthUser(userId: string, authUserId: string): Promise<void>;
+  provisionStaffAuthLink(actor: RepositoryUser, id: string, authUserId: string): Promise<RepositoryUser>;
   login(payload: { userId?: string; email?: string }): Promise<RepositoryUser>;
   recordAudit(user: RepositoryUser | null, action: string, category: string, details: string, recordId?: string): Promise<void>;
 
   getUsers(): Promise<RepositoryUser[]>;
   createUser(actor: RepositoryUser, payload: any): Promise<RepositoryUser>;
+  registerStaffAccount(payload: { name: string; email: string; authUserId?: string }): Promise<RepositoryUser>;
   updateUser(actor: RepositoryUser, id: string, payload: any): Promise<RepositoryUser>;
   deleteUser(actor: RepositoryUser, id: string): Promise<{ message: string }>;
+  getAccessRequests(): Promise<StaffAccessRequestRecord[]>;
+  createAccessRequest(payload: {
+    fullName: string;
+    email: string;
+    phone?: string;
+    department?: string;
+    requestedRole?: string;
+    notes?: string;
+  }): Promise<StaffAccessRequestRecord>;
+  resolveAccessRequest(
+    actor: RepositoryUser,
+    id: string,
+    status: 'approved' | 'declined',
+    reviewNote?: string
+  ): Promise<StaffAccessRequestRecord>;
 
   getRoles(): Promise<{ roles: any[]; permissions: typeof PERMISSION_DEFINITIONS }>;
   createRole(actor: RepositoryUser, payload: any): Promise<any>;
@@ -198,7 +310,8 @@ export interface DatabaseRepository {
   clearAllTransactions(actor: RepositoryUser): Promise<{ count: number; message: string }>;
 
   getPayments(): Promise<any[]>;
-  recordPayment(actor: RepositoryUser, payload: any): Promise<{ payment: any; receipt: any; transaction: any }>;
+  recordPayment(actor: RepositoryUser, payload: any): Promise<{ payment: any; receipt: any | null; transaction: any; cachedDuplicate?: boolean }>;
+  generateReceiptForPayment(actor: RepositoryUser, payload: { paymentId: string; notes?: string }): Promise<{ receipt: any; payment: any }>;
 
   getReceipts(includeArchived?: boolean): Promise<any[]>;
   getReceipt(idOrNumber: string): Promise<any | null>;
@@ -369,10 +482,16 @@ class JsonFileRepository implements DatabaseRepository {
   }
 
   async findUserByAuthIdOrEmail(_authUserId: string, email: string): Promise<RepositoryUser | null> {
+    const res = await this.resolveAuthUserStatus(_authUserId, email);
+    return res.status === 'active' ? res.user : null;
+  }
+
+  async resolveAuthUserStatus(_authUserId: string, email: string): Promise<AuthUserLookupResult> {
     const db = this.readDB();
-    return (
-      db.users.find((u) => u.email.toLowerCase() === email.toLowerCase() && u.active) || null
-    );
+    const target = db.users.find((u) => u.email.toLowerCase() === email.toLowerCase());
+    if (!target) return { status: 'missing' };
+    if (!target.active) return { status: 'inactive' };
+    return { status: 'active', user: { ...target, hasAuthAccount: Boolean(target.authUserId) } };
   }
 
   async getDefaultAdminUser(): Promise<RepositoryUser | null> {
@@ -381,6 +500,17 @@ class JsonFileRepository implements DatabaseRepository {
   }
 
   async linkAuthUser(): Promise<void> {}
+
+  async provisionStaffAuthLink(actor: RepositoryUser, id: string, authUserId: string): Promise<RepositoryUser> {
+    const db = this.readDB();
+    const target = db.users.find((u) => u.id === id);
+    if (!target) throw new AppError('Staff account not found.', 404);
+    target.authUserId = authUserId;
+    target.hasAuthAccount = true;
+    this.pushAudit(db, actor, 'STAFF_AUTH_PROVISIONED', 'AUTH', `Provisioned login auth for ${target.name} (${target.email})`, target.id);
+    this.writeDB(db);
+    return target;
+  }
 
   async login(payload: { userId?: string; email?: string }): Promise<RepositoryUser> {
     const db = this.readDB();
@@ -439,20 +569,73 @@ class JsonFileRepository implements DatabaseRepository {
     return newUser;
   }
 
+  async registerStaffAccount(payload: { name: string; email: string; authUserId?: string }): Promise<RepositoryUser> {
+    const db = this.readDB();
+    const cleanName = String(payload.name || '').trim();
+    const normalizedEmail = String(payload.email || '').trim().toLowerCase();
+    if (!cleanName || !normalizedEmail) {
+      throw new AppError('Full name and staff email are required.', 400);
+    }
+    const existing = db.users.find((u) => String(u.email || '').trim().toLowerCase() === normalizedEmail);
+    if (existing) {
+      throw new AppError('An account with this staff email already exists.', 409);
+    }
+    const newUser: RepositoryUser = {
+      id: `usr_${Date.now()}`,
+      ...(payload.authUserId ? { authUserId: payload.authUserId } : {}),
+      name: cleanName,
+      email: normalizedEmail,
+      role: 'staff',
+      phone: '',
+      active: true,
+      createdAt: new Date().toISOString(),
+    };
+    db.users.push(newUser);
+    this.pushAudit(
+      db,
+      newUser,
+      'STAFF_REGISTERED',
+      'AUTH',
+      `Staff account registered for ${cleanName} (${normalizedEmail}) with default role 'staff'.`,
+      newUser.id
+    );
+    this.writeDB(db);
+    return newUser;
+  }
+
   async updateUser(actor: RepositoryUser, id: string, payload: any): Promise<RepositoryUser> {
     const db = this.readDB();
     const index = db.users.findIndex((u) => u.id === id);
     if (index === -1) throw new AppError('User not found.', 404);
-    const { name, role, phone, active, customPermissions } = payload;
+    const { name, email, role, phone, department, active, customPermissions } = payload;
+    let nextEmail = db.users[index].email;
+    if (email !== undefined) {
+      nextEmail = assertValidEmail(email);
+      const dup = db.users.find(
+        (u, idx) => idx !== index && normalizeEmail(u.email) === nextEmail
+      );
+      if (dup) {
+        throw new AppError('A staff member with this email already exists.', 409);
+      }
+    }
     db.users[index] = {
       ...db.users[index],
-      name: name ?? db.users[index].name,
+      name: name !== undefined ? String(name).trim() || db.users[index].name : db.users[index].name,
+      email: nextEmail,
       role: role ?? db.users[index].role,
-      phone: phone ?? db.users[index].phone,
+      phone: phone !== undefined ? String(phone).trim() : db.users[index].phone,
+      ...(department !== undefined ? { department: String(department).trim() } : {}),
       active: active !== undefined ? Boolean(active) : db.users[index].active,
       ...(customPermissions !== undefined ? { customPermissions } : {}),
     };
-    this.pushAudit(db, actor, 'USER_UPDATED', 'AUTH', `Updated account details for ${db.users[index].name}`, id);
+    this.pushAudit(
+      db,
+      actor,
+      'USER_UPDATED',
+      'AUTH',
+      `Updated account details for ${db.users[index].name} (${db.users[index].email})`,
+      id
+    );
     this.writeDB(db);
     return db.users[index];
   }
@@ -482,6 +665,84 @@ class JsonFileRepository implements DatabaseRepository {
     );
     this.writeDB(db);
     return { message: `Staff member ${targetUser.name} has been permanently removed and access revoked.` };
+  }
+
+  async getAccessRequests(): Promise<StaffAccessRequestRecord[]> {
+    const db = this.readDB();
+    return Array.isArray(db.accessRequests) ? db.accessRequests : [];
+  }
+
+  async createAccessRequest(payload: {
+    fullName: string;
+    email: string;
+    phone?: string;
+    department?: string;
+    requestedRole?: string;
+    notes?: string;
+  }): Promise<StaffAccessRequestRecord> {
+    const db = this.readDB();
+    if (!Array.isArray(db.accessRequests)) db.accessRequests = [];
+    const normalizedEmail = String(payload.email || '').trim().toLowerCase();
+    const existingPending = db.accessRequests.find(
+      (r) => r.email.toLowerCase() === normalizedEmail && r.status === 'pending'
+    );
+    if (existingPending) {
+      throw new AppError(
+        'An onboarding request for this email is already pending Administrator review.',
+        409
+      );
+    }
+    const now = new Date().toISOString();
+    const record: StaffAccessRequestRecord = {
+      id: `req_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      fullName: String(payload.fullName || '').trim(),
+      email: normalizedEmail,
+      phone: String(payload.phone || '').trim(),
+      department: String(payload.department || 'Operations').trim() || 'Operations',
+      requestedRole: String(payload.requestedRole || 'staff').trim() || 'staff',
+      notes: String(payload.notes || '').trim(),
+      status: 'pending',
+      createdAt: now,
+      updatedAt: now,
+    };
+    db.accessRequests.unshift(record);
+    this.pushAudit(
+      db,
+      { id: 'usr_onboarding', name: record.fullName, role: 'applicant' },
+      'ACCESS_REQUEST_SUBMITTED',
+      'AUTH',
+      `Staff onboarding access request submitted for ${record.fullName} (${record.email}, requested role: ${record.requestedRole}).`,
+      record.id
+    );
+    this.writeDB(db);
+    return record;
+  }
+
+  async resolveAccessRequest(
+    actor: RepositoryUser,
+    id: string,
+    status: 'approved' | 'declined',
+    reviewNote = ''
+  ): Promise<StaffAccessRequestRecord> {
+    const db = this.readDB();
+    if (!Array.isArray(db.accessRequests)) db.accessRequests = [];
+    const target = db.accessRequests.find((r) => r.id === id);
+    if (!target) throw new AppError('Staff access request not found.', 404);
+    target.status = status;
+    target.reviewedByName = actor.name;
+    target.reviewedAt = new Date().toISOString();
+    target.reviewNote = reviewNote.trim();
+    target.updatedAt = new Date().toISOString();
+    this.pushAudit(
+      db,
+      actor,
+      status === 'approved' ? 'ACCESS_REQUEST_APPROVED' : 'ACCESS_REQUEST_DECLINED',
+      'AUTH',
+      `${status === 'approved' ? 'Approved' : 'Declined'} staff access request for ${target.fullName} (${target.email}).`,
+      target.id
+    );
+    this.writeDB(db);
+    return target;
   }
 
   async getRoles() {
@@ -1044,28 +1305,56 @@ class JsonFileRepository implements DatabaseRepository {
 
   async recordPayment(actor: RepositoryUser, payload: any) {
     const db = this.readDB();
-    const { transactionId, amount, paymentMethod, paymentType, referenceNote, paymentDate } = payload;
+    const {
+      transactionId,
+      amount,
+      paymentMethod,
+      paymentType,
+      referenceNote,
+      paymentDate,
+      idempotencyKey,
+      allowDuplicate,
+    } = payload;
     const txn = db.transactions.find((t) => t.id === transactionId);
     if (!txn) throw new AppError('Transaction not found.', 404);
 
+    if (idempotencyKey) {
+      const existingByKey = db.payments.find((p) => p.idempotencyKey === idempotencyKey);
+      if (existingByKey) {
+        return { payment: existingByKey, receipt: null, transaction: txn, cachedDuplicate: true };
+      }
+    }
+
     const payAmount = Number(amount);
-    if (!payAmount || payAmount <= 0) throw new AppError('Payment amount must be greater than zero.', 400);
-    if (payAmount > txn.outstandingBalance + 0.001) {
+    if (!Number.isFinite(payAmount) || payAmount <= 0) {
+      throw new AppError('Payment amount must be greater than zero.', 400);
+    }
+    if (payAmount > Number(txn.outstandingBalance || 0) + 0.001) {
       throw new AppError(
-        `Payment amount (${txn.currency} ${payAmount.toFixed(2)}) exceeds remaining balance (${txn.currency} ${txn.outstandingBalance.toFixed(2)}).`,
+        `Payment amount (${txn.currency} ${payAmount.toFixed(2)}) exceeds remaining balance (${txn.currency} ${Number(txn.outstandingBalance || 0).toFixed(2)}).`,
         400
       );
     }
 
-    const customer = db.customers.find((c) => c.id === txn.customerId);
-    const currentSeq = Number(db.settings.receiptNumberSequence || 1001);
-    const year = new Date().getFullYear();
-    const receiptPrefix = db.settings.receiptPrefix || 'DARX-REC';
-    const receiptNumber = `${receiptPrefix}-${year}-${String(currentSeq).padStart(6, '0')}`;
-    db.settings.receiptNumberSequence = currentSeq + 1;
+    const method = paymentMethod || 'Cash';
+    const createdIso = parseOptionalPaymentTimestamp(paymentDate);
+    if (!allowDuplicate) {
+      const recentDup = db.payments.find(
+        (p) =>
+          p.transactionId === txn.id &&
+          Math.abs(Number(p.amount) - payAmount) < 0.005 &&
+          p.paymentMethod === method &&
+          Date.now() - new Date(p.createdAt).getTime() < 15000
+      );
+      if (recentDup) {
+        throw new AppError(
+          'A matching payment for this transaction was just recorded. Please review the payment ledger before recording another.',
+          409
+        );
+      }
+    }
 
     const paymentId = `pay_${Date.now()}`;
-    const receiptId = `rec_${Date.now()}`;
     const previousPaid = Number(txn.amountPaid || 0);
     const newCumulativePaid = previousPaid + payAmount;
     const newRemainingBalance = Math.max(0, Number(txn.grandTotal) - newCumulativePaid);
@@ -1074,17 +1363,19 @@ class JsonFileRepository implements DatabaseRepository {
     if (newRemainingBalance <= 0.001) paymentStatus = 'Paid';
     else if (newCumulativePaid <= 0) paymentStatus = 'Unpaid';
 
-    const method = paymentMethod || 'Cash';
-    const type = paymentType || (newRemainingBalance <= 0.001 ? 'Full Payment' : previousPaid === 0 ? 'Deposit' : 'Instalment');
+    const type =
+      paymentType ||
+      (newRemainingBalance <= 0.001 ? 'Full Payment' : previousPaid === 0 ? 'Deposit' : 'Instalment');
 
     const newPayment = {
       id: paymentId,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
       transactionId: txn.id,
       transactionReference: txn.reference,
       customerId: txn.customerId,
       customerName: txn.customerName,
-      receiptId,
-      receiptNumber,
+      receiptId: '',
+      receiptNumber: '',
       amount: payAmount,
       currency: txn.currency,
       paymentMethod: method,
@@ -1092,13 +1383,61 @@ class JsonFileRepository implements DatabaseRepository {
       referenceNote: referenceNote || '',
       staffId: actor.id,
       staffName: actor.name,
-      createdAt: new Date().toISOString(),
+      createdAt: createdIso,
     };
 
     txn.amountPaid = newCumulativePaid;
     txn.outstandingBalance = newRemainingBalance;
     txn.paymentStatus = paymentStatus;
     txn.updatedAt = new Date().toISOString();
+
+    db.payments.unshift(newPayment);
+
+    this.pushAudit(
+      db,
+      actor,
+      'PAYMENT_RECORDED',
+      'PAYMENT',
+      `Recorded ${type} of ${txn.currency} ${payAmount.toFixed(2)} on ${txn.reference}. Receipt not yet generated. Outstanding: ${txn.currency} ${newRemainingBalance.toFixed(2)}`,
+      paymentId
+    );
+    this.writeDB(db);
+    return { payment: newPayment, receipt: null, transaction: txn };
+  }
+
+  async generateReceiptForPayment(actor: RepositoryUser, payload: { paymentId: string; notes?: string }) {
+    const db = this.readDB();
+    const { paymentId, notes } = payload || {};
+    if (!paymentId) throw new AppError('Payment ID is required to generate a receipt.', 400);
+    const payment = db.payments.find((p) => p.id === paymentId);
+    if (!payment) throw new AppError('Payment record not found.', 404);
+    if (payment.receiptId || db.receipts.some((r) => r.paymentId === payment.id)) {
+      throw new AppError('An official receipt has already been generated for this payment.', 409);
+    }
+
+    const txn = db.transactions.find((t) => t.id === payment.transactionId);
+    if (!txn) throw new AppError('Linked transaction not found for this payment.', 404);
+    const customer = db.customers.find((c) => c.id === txn.customerId);
+
+    const currentSeq = Number(db.settings.receiptNumberSequence || 1001);
+    const year = new Date().getFullYear();
+    const receiptPrefix = db.settings.receiptPrefix || 'DARX-REC';
+    const receiptNumber = `${receiptPrefix}-${year}-${String(currentSeq).padStart(6, '0')}`;
+    db.settings.receiptNumberSequence = currentSeq + 1;
+
+    const receiptId = `rec_${Date.now()}`;
+    const txnPayments = db.payments
+      .filter((p) => p.transactionId === txn.id && p.paymentType !== 'Refund')
+      .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+    let cumulativeAtPayment = 0;
+    for (const p of txnPayments) {
+      cumulativeAtPayment += Number(p.amount || 0);
+      if (p.id === payment.id) break;
+    }
+    if (cumulativeAtPayment === 0) cumulativeAtPayment = Number(payment.amount || 0);
+    const previousPaid = Math.max(0, cumulativeAtPayment - Number(payment.amount || 0));
+    const remainingBalance = Math.max(0, Number(txn.grandTotal || 0) - cumulativeAtPayment);
+    const status = remainingBalance <= 0.001 ? 'Paid' : cumulativeAtPayment > 0 ? 'Partially Paid' : 'Unpaid';
 
     const receiptSnapshot = {
       company: {
@@ -1126,68 +1465,64 @@ class JsonFileRepository implements DatabaseRepository {
       },
       transaction: {
         reference: txn.reference,
-        transactionDate: txn.transactionDate || txn.createdAt.slice(0, 10),
-        items: JSON.parse(JSON.stringify(txn.items)),
-        subtotal: txn.subtotal,
-        discountAmount: txn.discountAmount,
-        taxAmount: txn.taxAmount,
-        grandTotal: txn.grandTotal,
+        transactionDate: normalizeDateOnly(txn.transactionDate, safeIsoTimestamp(txn.createdAt).slice(0, 10)),
+        items: JSON.parse(JSON.stringify(txn.items || [])),
+        subtotal: Number(txn.subtotal || 0),
+        discountAmount: Number(txn.discountAmount || 0),
+        taxAmount: Number(txn.taxAmount || 0),
+        grandTotal: Number(txn.grandTotal || 0),
         currency: txn.currency,
         orderStatus: txn.orderStatus,
       },
       payment: {
-        paymentId,
-        amountPaidThisReceipt: payAmount,
-        cumulativePaid: newCumulativePaid,
+        paymentId: payment.id,
+        amountPaidThisReceipt: Number(payment.amount || 0),
+        cumulativePaid: cumulativeAtPayment,
         previousPaid,
-        remainingBalance: newRemainingBalance,
-        paymentMethod: method,
-        paymentType: type,
-        paymentStatus,
+        remainingBalance,
+        paymentMethod: payment.paymentMethod,
+        paymentType: payment.paymentType,
+        paymentStatus: status,
       },
     };
 
-    const receiptIssueDate = paymentDate
-      ? new Date(paymentDate).toISOString()
-      : txn.transactionDate
-      ? new Date(txn.transactionDate + 'T12:00:00Z').toISOString()
-      : new Date().toISOString();
-
+    const receiptIssueDate = safeIsoTimestamp(payment.createdAt);
     const newReceipt = {
       id: receiptId,
       receiptNumber,
       transactionId: txn.id,
-      paymentId,
+      paymentId: payment.id,
+      amount: Number(payment.amount || 0),
+      currency: payment.currency || txn.currency,
+      balanceRemaining: remainingBalance,
       issueDate: receiptIssueDate,
       staffId: actor.id,
       staffName: actor.name,
       snapshot: receiptSnapshot,
-      notes: referenceNote || (newRemainingBalance === 0 ? 'Full payment completed.' : `Balance of ${txn.currency} ${newRemainingBalance.toFixed(2)} remaining.`),
-      status: paymentStatus,
+      notes:
+        (notes && notes.trim()) ||
+        payment.referenceNote ||
+        (remainingBalance <= 0.001
+          ? 'Full payment completed.'
+          : `Balance of ${txn.currency} ${remainingBalance.toFixed(2)} remaining.`),
+      status,
       createdAt: new Date().toISOString(),
     };
 
-    db.payments.unshift(newPayment);
+    payment.receiptId = receiptId;
+    payment.receiptNumber = receiptNumber;
     db.receipts.unshift(newReceipt);
 
     this.pushAudit(
       db,
       actor,
-      'PAYMENT_RECORDED',
-      'PAYMENT',
-      `Recorded ${type} of ${txn.currency} ${payAmount.toFixed(2)} on ${txn.reference}. Receipt: ${receiptNumber}. Outstanding: ${txn.currency} ${newRemainingBalance.toFixed(2)}`,
-      paymentId
-    );
-    this.pushAudit(
-      db,
-      actor,
       'RECEIPT_ISSUED',
       'RECEIPT',
-      `Issued official receipt ${receiptNumber} for ${txn.customerName}`,
+      `Explicitly generated official receipt ${receiptNumber} for payment ${payment.id} (${txn.customerName})`,
       receiptId
     );
     this.writeDB(db);
-    return { payment: newPayment, receipt: newReceipt, transaction: txn };
+    return { receipt: newReceipt, payment };
   }
 
   async getReceipts(includeArchived = false) {
@@ -1488,12 +1823,14 @@ class PostgresRepository implements DatabaseRepository {
       id: row.legacy_id || row.profile_id,
       profileUuid: row.profile_id,
       authUserId: row.auth_user_id || undefined,
+      hasAuthAccount: Boolean(row.auth_user_id),
       name: row.full_name,
       email: row.email,
       role: row.role_slug || 'staff',
       phone: row.phone || '',
+      department: row.department || 'Operations',
       avatar: row.avatar_url || '',
-      active: Boolean(row.active && row.staff_active !== false),
+      active: Boolean(row.active && row.staff_active !== false && row.role_active !== false),
       customPermissions: Array.isArray(row.custom_permissions) ? row.custom_permissions : [],
       createdAt: new Date(row.created_at).toISOString(),
     };
@@ -1530,7 +1867,7 @@ class PostgresRepository implements DatabaseRepository {
   async findUserById(id: string): Promise<RepositoryUser | null> {
     const { rows } = await this.pool.query(
       `SELECT p.id AS profile_id, p.legacy_id, p.auth_user_id, p.full_name, p.email, p.phone,
-              p.avatar_url, p.active, p.created_at, s.active AS staff_active,
+              p.avatar_url, p.active, p.created_at, s.active AS staff_active, s.department,
               s.custom_permissions, r.slug AS role_slug
        FROM public.profiles p
        LEFT JOIN public.staff s ON s.profile_id = p.id
@@ -1543,27 +1880,45 @@ class PostgresRepository implements DatabaseRepository {
   }
 
   async findUserByAuthIdOrEmail(authUserId: string, email: string): Promise<RepositoryUser | null> {
+    const res = await this.resolveAuthUserStatus(authUserId, email);
+    return res.status === 'active' ? res.user : null;
+  }
+
+  async resolveAuthUserStatus(authUserId: string, email: string): Promise<AuthUserLookupResult> {
     const { rows } = await this.pool.query(
       `SELECT p.id AS profile_id, p.legacy_id, p.auth_user_id, p.full_name, p.email, p.phone,
-              p.avatar_url, p.active, p.created_at, s.active AS staff_active,
-              s.custom_permissions, r.slug AS role_slug
+              p.avatar_url, p.active, p.created_at, s.active AS staff_active, s.department,
+              s.custom_permissions, r.slug AS role_slug, r.active AS role_active
        FROM public.profiles p
        LEFT JOIN public.staff s ON s.profile_id = p.id
        LEFT JOIN public.roles r ON r.id = s.role_id
-       WHERE (p.auth_user_id::text = $1 OR LOWER(p.email) = LOWER($2))
-         AND p.active = TRUE AND COALESCE(s.active, TRUE) = TRUE
+       WHERE ($1 <> '' AND p.auth_user_id::text = $1)
+          OR ($2 <> '' AND LOWER(p.email) = LOWER($2))
+       ORDER BY CASE WHEN p.auth_user_id::text = $1 THEN 0 ELSE 1 END
        LIMIT 1`,
       [authUserId || '', email || '']
     );
-    if (!rows[0]) return null;
-    if (authUserId && !rows[0].auth_user_id) {
-      await this.pool.query(`UPDATE public.profiles SET auth_user_id = $1 WHERE id = $2`, [
-        authUserId,
-        rows[0].profile_id,
-      ]);
-      rows[0].auth_user_id = authUserId;
+    if (!rows[0]) return { status: 'missing' };
+
+    const row = rows[0];
+    const isActive =
+      Boolean(row.active) && row.staff_active !== false && row.role_active !== false;
+    if (!isActive) return { status: 'inactive' };
+
+    if (
+      authUserId &&
+      !row.auth_user_id &&
+      email &&
+      String(row.email || '').trim().toLowerCase() === email.trim().toLowerCase()
+    ) {
+      await this.pool.query(
+        `UPDATE public.profiles SET auth_user_id = $1, updated_at = NOW() WHERE id = $2`,
+        [authUserId, row.profile_id]
+      );
+      row.auth_user_id = authUserId;
     }
-    return this.mapUserRow(rows[0]);
+
+    return { status: 'active', user: this.mapUserRow(row) };
   }
 
   async getDefaultAdminUser(): Promise<RepositoryUser | null> {
@@ -1586,6 +1941,70 @@ class PostgresRepository implements DatabaseRepository {
       `UPDATE public.profiles SET auth_user_id = $1 WHERE legacy_id = $2 OR id::text = $2`,
       [authUserId, userId]
     );
+  }
+
+  async provisionStaffAuthLink(
+    actor: RepositoryUser,
+    id: string,
+    authUserId: string
+  ): Promise<RepositoryUser> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const found = await client.query(
+        `SELECT p.id AS profile_id, p.legacy_id, p.auth_user_id, p.full_name, p.email,
+                r.slug AS role_slug
+         FROM public.profiles p
+         LEFT JOIN public.staff s ON s.profile_id = p.id
+         LEFT JOIN public.roles r ON r.id = s.role_id
+         WHERE p.legacy_id = $1 OR p.id::text = $1
+         LIMIT 1
+         FOR UPDATE OF p`,
+        [id]
+      );
+      if (!found.rows[0]) {
+        throw new AppError('Staff account not found.', 404);
+      }
+      const target = found.rows[0];
+      if (target.auth_user_id && target.auth_user_id !== authUserId) {
+        throw new AppError(
+          'This staff profile is already linked to a different Supabase Auth user ID.',
+          409
+        );
+      }
+      const conflict = await client.query(
+        `SELECT id FROM public.profiles WHERE auth_user_id = $1 AND id <> $2 LIMIT 1`,
+        [authUserId, target.profile_id]
+      );
+      if (conflict.rows[0]) {
+        throw new AppError(
+          'This Supabase Auth user ID is already linked to another staff profile.',
+          409
+        );
+      }
+
+      await client.query(
+        `UPDATE public.profiles SET auth_user_id = $1, updated_at = NOW() WHERE id = $2`,
+        [authUserId, target.profile_id]
+      );
+      await this.insertAudit(
+        client,
+        actor,
+        'STAFF_AUTH_PROVISIONED',
+        'AUTH',
+        `Provisioned Supabase Auth login for ${target.full_name} (${target.email}, role: ${target.role_slug || 'staff'}).`,
+        target.legacy_id || target.profile_id
+      );
+      await client.query('COMMIT');
+      const updated = await this.findUserById(target.legacy_id || target.profile_id);
+      if (!updated) throw new AppError('Unable to reload provisioned staff profile.', 500);
+      return updated;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   async login(payload: { userId?: string; email?: string }): Promise<RepositoryUser> {
@@ -1621,8 +2040,8 @@ class PostgresRepository implements DatabaseRepository {
   async getUsers(): Promise<RepositoryUser[]> {
     const { rows } = await this.pool.query(
       `SELECT p.id AS profile_id, p.legacy_id, p.auth_user_id, p.full_name, p.email, p.phone,
-              p.avatar_url, p.active, p.created_at, s.active AS staff_active,
-              s.custom_permissions, r.slug AS role_slug
+              p.avatar_url, p.active, p.created_at, s.active AS staff_active, s.department,
+              s.custom_permissions, r.slug AS role_slug, r.active AS role_active
        FROM public.profiles p
        LEFT JOIN public.staff s ON s.profile_id = p.id
        LEFT JOIN public.roles r ON r.id = s.role_id
@@ -1632,14 +2051,16 @@ class PostgresRepository implements DatabaseRepository {
   }
 
   async createUser(actor: RepositoryUser, payload: any): Promise<RepositoryUser> {
-    const { name, email, role, phone, authUserId } = payload;
-    if (!name || !email || !role) throw new AppError('Name, email, and role are required.', 400);
+    const { name, email, phone, authUserId, department, customPermissions } = payload;
+    const role = String(payload.role || 'staff').trim() || 'staff';
+    const cleanDepartment = String(department || 'Operations').trim() || 'Operations';
+    if (!name || !email) throw new AppError('Name and email are required.', 400);
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
       const dup = await client.query(`SELECT id FROM public.profiles WHERE LOWER(email) = LOWER($1)`, [email.trim()]);
       if (dup.rowCount && dup.rowCount > 0) {
-        throw new AppError('A staff member with this email already exists.', 400);
+        throw new AppError('A staff member with this email already exists.', 409);
       }
       const roleRes = await client.query(`SELECT id, slug FROM public.roles WHERE slug = $1 OR id::text = $1 LIMIT 1`, [role]);
       const roleRow = roleRes.rows[0] || (await client.query(`SELECT id, slug FROM public.roles WHERE slug = 'staff' LIMIT 1`)).rows[0];
@@ -1652,26 +2073,100 @@ class PostgresRepository implements DatabaseRepository {
       );
       const profileId = profRes.rows[0].id;
       await client.query(
-        `INSERT INTO public.staff (profile_id, role_id, legacy_user_id, active, created_by)
-         VALUES ($1, $2, $3, TRUE, $4)`,
-        [profileId, roleRow.id, legacyId, actor.profileUuid || null]
+        `INSERT INTO public.staff (profile_id, role_id, legacy_user_id, department, custom_permissions, active, created_by)
+         VALUES ($1, $2, $3, $4, COALESCE($5, '{}'::text[]), TRUE, $6)`,
+        [
+          profileId,
+          roleRow.id,
+          legacyId,
+          cleanDepartment,
+          Array.isArray(customPermissions) ? customPermissions : null,
+          actor.profileUuid || null,
+        ]
       );
       const created: RepositoryUser = {
         id: legacyId,
         profileUuid: profileId,
         authUserId: authUserId || undefined,
+        hasAuthAccount: Boolean(authUserId),
         name: name.trim(),
         email: email.trim().toLowerCase(),
         role: roleRow.slug,
         phone: phone || '',
+        department: cleanDepartment,
+        customPermissions: Array.isArray(customPermissions) ? customPermissions : [],
         active: true,
         createdAt: new Date(profRes.rows[0].created_at).toISOString(),
       };
-      await this.insertAudit(client, actor, 'USER_CREATED', 'AUTH', `Created staff account for ${name} (${roleRow.slug})`, created.id);
+      await this.insertAudit(client, actor, 'USER_CREATED', 'AUTH', `Created staff account for ${name} (${roleRow.slug}, ${cleanDepartment})`, created.id);
       await client.query('COMMIT');
       return created;
     } catch (err) {
       await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async registerStaffAccount(payload: { name: string; email: string; authUserId?: string }): Promise<RepositoryUser> {
+    const cleanName = String(payload.name || '').trim();
+    const normalizedEmail = String(payload.email || '').trim().toLowerCase();
+    if (!cleanName || !normalizedEmail) {
+      throw new AppError('Full name and staff email are required.', 400);
+    }
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const dup = await client.query(`SELECT id FROM public.profiles WHERE LOWER(email) = LOWER($1)`, [normalizedEmail]);
+      if (dup.rowCount && dup.rowCount > 0) {
+        throw new AppError('An account with this staff email already exists.', 409);
+      }
+      const staffRoleRes = await client.query(`SELECT id, slug FROM public.roles WHERE slug = 'staff' LIMIT 1`);
+      if (!staffRoleRes.rows[0]) {
+        throw new AppError('Default staff role is not configured in database.', 500);
+      }
+      const roleRow = staffRoleRes.rows[0];
+      const legacyId = `usr_${Date.now()}`;
+      const profRes = await client.query(
+        `INSERT INTO public.profiles (auth_user_id, legacy_id, full_name, email, phone, active)
+         VALUES ($1, $2, $3, $4, '', TRUE)
+         RETURNING id, created_at`,
+        [payload.authUserId || null, legacyId, cleanName, normalizedEmail]
+      );
+      const profileId = profRes.rows[0].id;
+      await client.query(
+        `INSERT INTO public.staff (profile_id, role_id, legacy_user_id, active, created_by)
+         VALUES ($1, $2, $3, TRUE, $4)`,
+        [profileId, roleRow.id, legacyId, profileId]
+      );
+      const created: RepositoryUser = {
+        id: legacyId,
+        profileUuid: profileId,
+        authUserId: payload.authUserId || undefined,
+        hasAuthAccount: Boolean(payload.authUserId),
+        name: cleanName,
+        email: normalizedEmail,
+        role: 'staff',
+        phone: '',
+        active: true,
+        createdAt: new Date(profRes.rows[0].created_at).toISOString(),
+      };
+      await this.insertAudit(
+        client,
+        created,
+        'STAFF_REGISTERED',
+        'AUTH',
+        `Staff account registered for ${cleanName} (${normalizedEmail}) with default role 'staff'.`,
+        created.id
+      );
+      await client.query('COMMIT');
+      return created;
+    } catch (err: any) {
+      await client.query('ROLLBACK');
+      if (err?.code === '23505') {
+        throw new AppError('An account with this staff email already exists.', 409);
+      }
       throw err;
     } finally {
       client.release();
@@ -1687,14 +2182,30 @@ class PostgresRepository implements DatabaseRepository {
                 s.role_id, s.custom_permissions
          FROM public.profiles p
          LEFT JOIN public.staff s ON s.profile_id = p.id
-         WHERE p.legacy_id = $1 OR p.id::text = $1 LIMIT 1`,
+         WHERE p.legacy_id = $1 OR p.id::text = $1 LIMIT 1
+         FOR UPDATE OF p`,
         [id]
       );
       if (!found.rows[0]) throw new AppError('User not found.', 404);
       const row = found.rows[0];
-      const nextName = payload.name ?? row.full_name;
-      const nextPhone = payload.phone ?? row.phone;
+      const nextName =
+        payload.name !== undefined ? String(payload.name).trim() || row.full_name : row.full_name;
+      const nextPhone = payload.phone !== undefined ? String(payload.phone).trim() : row.phone;
       const nextActive = payload.active !== undefined ? Boolean(payload.active) : row.active;
+
+      let nextEmail = row.email;
+      if (payload.email !== undefined) {
+        nextEmail = assertValidEmail(payload.email);
+        if (nextEmail !== normalizeEmail(row.email)) {
+          const dupEmail = await client.query(
+            `SELECT id FROM public.profiles WHERE LOWER(email) = LOWER($1) AND id <> $2 LIMIT 1`,
+            [nextEmail, row.profile_id]
+          );
+          if (dupEmail.rowCount && dupEmail.rowCount > 0) {
+            throw new AppError('A staff member with this email already exists.', 409);
+          }
+        }
+      }
 
       let nextRoleId = row.role_id;
       if (payload.role) {
@@ -1703,27 +2214,49 @@ class PostgresRepository implements DatabaseRepository {
       }
 
       await client.query(
-        `UPDATE public.profiles SET full_name = $1, phone = $2, active = $3 WHERE id = $4`,
-        [nextName, nextPhone, nextActive, row.profile_id]
+        `UPDATE public.profiles SET full_name = $1, email = $2, phone = $3, active = $4 WHERE id = $5`,
+        [nextName, nextEmail, nextPhone, nextActive, row.profile_id]
       );
       await client.query(
-        `UPDATE public.staff SET role_id = $1, active = $2, custom_permissions = COALESCE($3, custom_permissions) WHERE profile_id = $4`,
-        [nextRoleId, nextActive, payload.customPermissions ?? null, row.profile_id]
+        `UPDATE public.staff SET role_id = $1, department = COALESCE($2, department), active = $3, custom_permissions = COALESCE($4, custom_permissions) WHERE profile_id = $5`,
+        [nextRoleId, payload.department ? String(payload.department).trim() : null, nextActive, payload.customPermissions ?? null, row.profile_id]
       );
 
-      await this.insertAudit(client, actor, 'USER_UPDATED', 'AUTH', `Updated account details for ${nextName}`, id);
+      const reloaded = await client.query(
+        `SELECT p.id AS profile_id, p.legacy_id, p.auth_user_id, p.full_name, p.email, p.phone,
+                p.avatar_url, p.active, p.created_at, s.active AS staff_active, s.department,
+                s.custom_permissions, r.slug AS role_slug, r.active AS role_active
+         FROM public.profiles p
+         LEFT JOIN public.staff s ON s.profile_id = p.id
+         LEFT JOIN public.roles r ON r.id = s.role_id
+         WHERE p.id = $1 LIMIT 1`,
+        [row.profile_id]
+      );
+      await this.insertAudit(
+        client,
+        actor,
+        'USER_UPDATED',
+        'AUTH',
+        `Updated account details for ${nextName} (${nextEmail})`,
+        id
+      );
       await client.query('COMMIT');
-      return (await this.findUserById(id)) || {
-        id: row.legacy_id || row.profile_id,
-        name: nextName,
-        email: row.email,
-        role: payload.role || 'staff',
-        phone: nextPhone,
-        active: nextActive,
-        createdAt: new Date().toISOString(),
-      };
-    } catch (err) {
-      await client.query('ROLLBACK');
+      return reloaded.rows[0]
+        ? this.mapUserRow(reloaded.rows[0])
+        : {
+            id: row.legacy_id || row.profile_id,
+            name: nextName,
+            email: nextEmail,
+            role: payload.role || 'staff',
+            phone: nextPhone,
+            active: nextActive,
+            createdAt: new Date().toISOString(),
+          };
+    } catch (err: any) {
+      await client.query('ROLLBACK').catch(() => {});
+      if (err?.code === '23505') {
+        throw new AppError('A staff member with this email already exists.', 409);
+      }
       throw err;
     } finally {
       client.release();
@@ -1775,6 +2308,155 @@ class PostgresRepository implements DatabaseRepository {
       return { message: `Staff member ${target.full_name} has been permanently removed and access revoked.` };
     } catch (err) {
       await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async getAccessRequests(): Promise<StaffAccessRequestRecord[]> {
+    const { rows } = await this.pool.query(
+      `SELECT id, full_name, email, phone, department, requested_role, notes,
+              status, reviewed_by_name, reviewed_at, review_note, created_at, updated_at
+       FROM public.staff_access_requests
+       ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC`
+    );
+    return rows.map((r: any) => ({
+      id: r.id,
+      fullName: r.full_name,
+      email: r.email,
+      phone: r.phone || '',
+      department: r.department || 'Operations',
+      requestedRole: r.requested_role || 'staff',
+      notes: r.notes || '',
+      status: r.status,
+      reviewedByName: r.reviewed_by_name || undefined,
+      reviewedAt: r.reviewed_at ? new Date(r.reviewed_at).toISOString() : undefined,
+      reviewNote: r.review_note || '',
+      createdAt: new Date(r.created_at).toISOString(),
+      updatedAt: new Date(r.updated_at).toISOString(),
+    }));
+  }
+
+  async createAccessRequest(payload: {
+    fullName: string;
+    email: string;
+    phone?: string;
+    department?: string;
+    requestedRole?: string;
+    notes?: string;
+  }): Promise<StaffAccessRequestRecord> {
+    const normalizedEmail = String(payload.email || '').trim().toLowerCase();
+    const cleanName = String(payload.fullName || '').trim();
+    const cleanPhone = String(payload.phone || '').trim();
+    const cleanDept = String(payload.department || 'Operations').trim() || 'Operations';
+    const cleanRole = String(payload.requestedRole || 'staff').trim() || 'staff';
+    const cleanNotes = String(payload.notes || '').trim();
+
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const existingPending = await client.query(
+        `SELECT id FROM public.staff_access_requests WHERE LOWER(email) = LOWER($1) AND status = 'pending' LIMIT 1`,
+        [normalizedEmail]
+      );
+      if (existingPending.rowCount && existingPending.rowCount > 0) {
+        throw new AppError(
+          'An onboarding request for this email is already pending Administrator review.',
+          409
+        );
+      }
+
+      const res = await client.query(
+        `INSERT INTO public.staff_access_requests (
+          full_name, email, phone, department, requested_role, notes, status
+        ) VALUES ($1, $2, $3, $4, $5, $6, 'pending')
+        RETURNING id, full_name, email, phone, department, requested_role, notes, status, created_at, updated_at`,
+        [cleanName, normalizedEmail, cleanPhone, cleanDept, cleanRole, cleanNotes]
+      );
+      const r = res.rows[0];
+      await this.insertAudit(
+        client,
+        { id: 'usr_onboarding', name: cleanName, role: 'applicant' },
+        'ACCESS_REQUEST_SUBMITTED',
+        'AUTH',
+        `Staff onboarding access request submitted for ${cleanName} (${normalizedEmail}, role: ${cleanRole}, dept: ${cleanDept}).`,
+        r.id
+      );
+      await client.query('COMMIT');
+      return {
+        id: r.id,
+        fullName: r.full_name,
+        email: r.email,
+        phone: r.phone || '',
+        department: r.department || 'Operations',
+        requestedRole: r.requested_role || 'staff',
+        notes: r.notes || '',
+        status: r.status,
+        createdAt: new Date(r.created_at).toISOString(),
+        updatedAt: new Date(r.updated_at).toISOString(),
+      };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async resolveAccessRequest(
+    actor: RepositoryUser,
+    id: string,
+    status: 'approved' | 'declined',
+    reviewNote = ''
+  ): Promise<StaffAccessRequestRecord> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const actorProfileUuid = actor.profileUuid || (await this.resolveProfileUuid(client, actor.id));
+      const res = await client.query(
+        `UPDATE public.staff_access_requests
+         SET status = $1,
+             reviewed_by = $2,
+             reviewed_by_name = $3,
+             reviewed_at = NOW(),
+             review_note = $4,
+             updated_at = NOW()
+         WHERE id::text = $5
+         RETURNING id, full_name, email, phone, department, requested_role, notes,
+                   status, reviewed_by_name, reviewed_at, review_note, created_at, updated_at`,
+        [status, actorProfileUuid, actor.name, reviewNote.trim(), id]
+      );
+      if (!res.rows[0]) {
+        throw new AppError('Staff access request not found.', 404);
+      }
+      const r = res.rows[0];
+      await this.insertAudit(
+        client,
+        actor,
+        status === 'approved' ? 'ACCESS_REQUEST_APPROVED' : 'ACCESS_REQUEST_DECLINED',
+        'AUTH',
+        `${status === 'approved' ? 'Approved' : 'Declined'} staff access request for ${r.full_name} (${r.email}).`,
+        r.id
+      );
+      await client.query('COMMIT');
+      return {
+        id: r.id,
+        fullName: r.full_name,
+        email: r.email,
+        phone: r.phone || '',
+        department: r.department || 'Operations',
+        requestedRole: r.requested_role || 'staff',
+        notes: r.notes || '',
+        status: r.status,
+        reviewedByName: r.reviewed_by_name || undefined,
+        reviewedAt: r.reviewed_at ? new Date(r.reviewed_at).toISOString() : undefined,
+        reviewNote: r.review_note || '',
+        createdAt: new Date(r.created_at).toISOString(),
+        updatedAt: new Date(r.updated_at).toISOString(),
+      };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
       throw err;
     } finally {
       client.release();
@@ -2444,31 +3126,34 @@ class PostgresRepository implements DatabaseRepository {
       itemsByTxn.set(item.transaction_id, list);
     }
 
-    return rows.map((t) => ({
-      id: t.legacy_id || t.id,
-      reference: t.reference,
-      customerId: t.customer_legacy_id || t.customer_id || '',
-      customerName: t.customer_name,
-      customerPhone: t.customer_phone || '',
-      customerEmail: t.customer_email || '',
-      customerAddress: t.customer_address || '',
-      transactionDate: t.transaction_date ? String(t.transaction_date).slice(0, 10) : '',
-      currency: t.currency,
-      items: itemsByTxn.get(t.id) || [],
-      subtotal: Number(t.subtotal),
-      discountAmount: Number(t.discount_amount),
-      taxAmount: Number(t.tax_amount),
-      grandTotal: Number(t.grand_total),
-      amountPaid: Number(t.amount_paid),
-      outstandingBalance: Number(t.outstanding_balance),
-      paymentStatus: t.payment_status,
-      orderStatus: t.order_status,
-      notes: t.notes || '',
-      staffId: t.staff_legacy_id || t.staff_id || '',
-      staffName: t.staff_name || '',
-      createdAt: new Date(t.created_at).toISOString(),
-      updatedAt: new Date(t.updated_at).toISOString(),
-    }));
+    return rows.map((t) => {
+      const createdAtIso = safeIsoTimestamp(t.created_at);
+      return {
+        id: t.legacy_id || t.id,
+        reference: t.reference,
+        customerId: t.customer_legacy_id || t.customer_id || '',
+        customerName: t.customer_name,
+        customerPhone: t.customer_phone || '',
+        customerEmail: t.customer_email || '',
+        customerAddress: t.customer_address || '',
+        transactionDate: normalizeDateOnly(t.transaction_date, createdAtIso.slice(0, 10)),
+        currency: t.currency,
+        items: itemsByTxn.get(t.id) || [],
+        subtotal: Number(t.subtotal),
+        discountAmount: Number(t.discount_amount),
+        taxAmount: Number(t.tax_amount),
+        grandTotal: Number(t.grand_total),
+        amountPaid: Number(t.amount_paid),
+        outstandingBalance: Number(t.outstanding_balance),
+        paymentStatus: t.payment_status,
+        orderStatus: t.order_status,
+        notes: t.notes || '',
+        staffId: t.staff_legacy_id || t.staff_id || '',
+        staffName: t.staff_name || '',
+        createdAt: createdAtIso,
+        updatedAt: safeIsoTimestamp(t.updated_at, createdAtIso),
+      };
+    });
   }
 
   async getTransactions() {
@@ -2571,7 +3256,7 @@ class PostgresRepository implements DatabaseRepository {
       const txnCurrency = currency || settingsRow?.default_currency || 'GHS';
       const exRates = settingsRow?.exchange_rates || { GHS: 1 };
       const rateSnap = Number(exRates[txnCurrency] || 1);
-      const resolvedTxnDate = transactionDate || new Date().toISOString().slice(0, 10);
+      const resolvedTxnDate = normalizeDateOnly(transactionDate) || new Date().toISOString().slice(0, 10);
 
       const formattedItems: any[] = [];
       for (let idx = 0; idx < items.length; idx++) {
@@ -2879,18 +3564,83 @@ class PostgresRepository implements DatabaseRepository {
       referenceNote: p.reference_note || '',
       staffId: p.staff_legacy_id || p.staff_id || '',
       staffName: p.staff_name || '',
-      createdAt: new Date(p.created_at).toISOString(),
+      createdAt: safeIsoTimestamp(p.created_at),
     }));
   }
 
+  private mapPaymentRow(p: any, receiptLegacyId = '') {
+    return {
+      id: p.legacy_id || p.id,
+      transactionId: p.transaction_legacy_id || p.transaction_id || '',
+      transactionReference: p.transaction_reference || '',
+      customerId: p.customer_legacy_id || p.customer_id || '',
+      customerName: p.customer_name || '',
+      receiptId: receiptLegacyId || p.receipt_id || '',
+      receiptNumber: p.receipt_number || '',
+      amount: Number(p.amount),
+      currency: p.currency,
+      paymentMethod: p.payment_method,
+      paymentType: p.payment_type,
+      referenceNote: p.reference_note || '',
+      staffId: p.staff_legacy_id || p.staff_id || '',
+      staffName: p.staff_name || '',
+      createdAt: safeIsoTimestamp(p.created_at),
+    };
+  }
+
   async recordPayment(actor: RepositoryUser, payload: any) {
-    const { transactionId, amount, paymentMethod, paymentType, referenceNote, paymentDate } = payload;
+    const {
+      transactionId,
+      amount,
+      paymentMethod,
+      paymentType,
+      referenceNote,
+      paymentDate,
+      idempotencyKey,
+      allowDuplicate,
+    } = payload || {};
     const payAmount = Number(amount);
-    if (!payAmount || payAmount <= 0) throw new AppError('Payment amount must be greater than zero.', 400);
+    if (!Number.isFinite(payAmount) || payAmount <= 0) {
+      throw new AppError('Payment amount must be greater than zero.', 400);
+    }
+    if (!transactionId) {
+      throw new AppError('Transaction ID is required to record a payment.', 400);
+    }
+
+    const paymentCreatedIso = parseOptionalPaymentTimestamp(paymentDate);
+    const method = paymentMethod || 'Cash';
 
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
+
+      if (idempotencyKey) {
+        const dupByKey = await client.query(
+          `SELECT p.*, r.legacy_id AS rec_legacy_id
+           FROM public.payments p
+           LEFT JOIN public.receipts r ON r.id = p.receipt_id
+           WHERE p.idempotency_key = $1 LIMIT 1`,
+          [String(idempotencyKey)]
+        );
+        if (dupByKey.rows[0]) {
+          const existingPay = dupByKey.rows[0];
+          const txnResExisting = await client.query(
+            `SELECT * FROM public.transactions WHERE id = $1 LIMIT 1`,
+            [existingPay.transaction_id]
+          );
+          await client.query('COMMIT');
+          const mappedTxn = txnResExisting.rows[0]
+            ? (await this.mapTransactions([txnResExisting.rows[0]]))[0]
+            : null;
+          return {
+            payment: this.mapPaymentRow(existingPay, existingPay.rec_legacy_id || ''),
+            receipt: null,
+            transaction: mappedTxn,
+            cachedDuplicate: true,
+          };
+        }
+      }
+
       const txnRes = await client.query(
         `SELECT * FROM public.transactions WHERE (legacy_id = $1 OR id::text = $1) AND is_cleared = FALSE FOR UPDATE`,
         [transactionId]
@@ -2903,6 +3653,150 @@ class PostgresRepository implements DatabaseRepository {
           `Payment amount (${txnRow.currency} ${payAmount.toFixed(2)}) exceeds remaining balance (${txnRow.currency} ${outstanding.toFixed(2)}).`,
           400
         );
+      }
+
+      if (!allowDuplicate) {
+        const recentDupRes = await client.query(
+          `SELECT id FROM public.payments
+           WHERE transaction_id = $1
+             AND ABS(amount - $2) < 0.005
+             AND payment_method = $3
+             AND created_at >= NOW() - INTERVAL '15 seconds'
+           LIMIT 1`,
+          [txnRow.id, payAmount, method]
+        );
+        if (recentDupRes.rowCount && recentDupRes.rowCount > 0) {
+          throw new AppError(
+            'A matching payment for this transaction was just recorded. Please check the payment ledger before submitting again.',
+            409
+          );
+        }
+      }
+
+      const paymentLegacyId = `pay_${Date.now()}`;
+      const previousPaid = Number(txnRow.amount_paid || 0);
+      const newCumulativePaid = previousPaid + payAmount;
+      const newRemainingBalance = Math.max(0, Number(txnRow.grand_total) - newCumulativePaid);
+      let paymentStatus = 'Partially Paid';
+      if (newRemainingBalance <= 0.001) paymentStatus = 'Paid';
+      else if (newCumulativePaid <= 0) paymentStatus = 'Unpaid';
+
+      const type =
+        paymentType ||
+        (newRemainingBalance <= 0.001 ? 'Full Payment' : previousPaid === 0 ? 'Deposit' : 'Instalment');
+
+      const payIns = await client.query(
+        `INSERT INTO public.payments (
+          legacy_id, idempotency_key, transaction_id, transaction_legacy_id, transaction_reference,
+          customer_id, customer_legacy_id, customer_name, receipt_id, receipt_number,
+          amount, currency, exchange_rate_snapshot, payment_method, payment_type,
+          reference_note, staff_id, staff_legacy_id, staff_name, created_at
+        ) VALUES (
+          $1, $2, $3, $4, $5,
+          $6, $7, $8, NULL, '',
+          $9, $10, $11, $12, $13,
+          $14, $15, $16, $17, $18::timestamptz
+        ) RETURNING *`,
+        [
+          paymentLegacyId,
+          idempotencyKey ? String(idempotencyKey) : null,
+          txnRow.id,
+          txnRow.legacy_id || txnRow.id,
+          txnRow.reference,
+          txnRow.customer_id,
+          txnRow.customer_legacy_id || '',
+          txnRow.customer_name,
+          payAmount,
+          txnRow.currency,
+          Number(txnRow.exchange_rate_snapshot || 1),
+          method,
+          type,
+          referenceNote || '',
+          actor.profileUuid || null,
+          actor.id,
+          actor.name,
+          paymentCreatedIso,
+        ]
+      );
+
+      const updTxnRes = await client.query(
+        `UPDATE public.transactions SET amount_paid = $1, outstanding_balance = $2, payment_status = $3 WHERE id = $4 RETURNING *`,
+        [newCumulativePaid, newRemainingBalance, paymentStatus, txnRow.id]
+      );
+
+      await this.insertAudit(
+        client,
+        actor,
+        'PAYMENT_RECORDED',
+        'PAYMENT',
+        `Recorded ${type} of ${txnRow.currency} ${payAmount.toFixed(2)} on ${txnRow.reference}. Receipt awaiting explicit issuance. Outstanding: ${txnRow.currency} ${newRemainingBalance.toFixed(2)}`,
+        paymentLegacyId
+      );
+      await client.query('COMMIT');
+
+      const mappedTxn = (await this.mapTransactions([updTxnRes.rows[0]]))[0];
+      return {
+        payment: this.mapPaymentRow(payIns.rows[0]),
+        receipt: null,
+        transaction: mappedTxn,
+      };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async generateReceiptForPayment(actor: RepositoryUser, payload: { paymentId: string; notes?: string }) {
+    const { paymentId, notes } = payload || {};
+    if (!paymentId) {
+      throw new AppError('Payment ID is required to generate a receipt.', 400);
+    }
+
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const payRes = await client.query(
+        `SELECT * FROM public.payments WHERE legacy_id = $1 OR id::text = $1 LIMIT 1 FOR UPDATE`,
+        [paymentId]
+      );
+      if (!payRes.rows[0]) throw new AppError('Payment record not found.', 404);
+      const payRow = payRes.rows[0];
+
+      if (payRow.receipt_id) {
+        throw new AppError('An official receipt has already been generated for this payment.', 409);
+      }
+
+      const existingRec = await client.query(
+        `SELECT id, receipt_number FROM public.receipts
+         WHERE payment_id = $1 OR ($2 <> '' AND payment_legacy_id = $2)
+         LIMIT 1`,
+        [payRow.id, payRow.legacy_id || '']
+      );
+      if (existingRec.rows[0]) {
+        throw new AppError(
+          `Official receipt ${existingRec.rows[0].receipt_number} is already issued for this payment.`,
+          409
+        );
+      }
+
+      let txnRow: any = null;
+      if (payRow.transaction_id) {
+        const txnRes = await client.query(`SELECT * FROM public.transactions WHERE id = $1 LIMIT 1 FOR UPDATE`, [
+          payRow.transaction_id,
+        ]);
+        txnRow = txnRes.rows[0] || null;
+      } else if (payRow.transaction_legacy_id) {
+        const txnRes = await client.query(
+          `SELECT * FROM public.transactions WHERE legacy_id = $1 LIMIT 1 FOR UPDATE`,
+          [payRow.transaction_legacy_id]
+        );
+        txnRow = txnRes.rows[0] || null;
+      }
+      if (!txnRow) {
+        throw new AppError('Linked service transaction not found for this payment.', 404);
       }
 
       const itemsRes = await client.query(
@@ -2922,14 +3816,16 @@ class PostgresRepository implements DatabaseRepository {
         lineTotal: Number(item.line_total),
       }));
 
-      // Lock singleton settings row for collision-free receipt numbering
+      // Lock singleton settings row for collision-free sequential receipt numbering
       const settingsRes = await client.query(`SELECT * FROM public.company_settings WHERE id = 1 FOR UPDATE`);
       const settingsRow = settingsRes.rows[0];
       const currentSeq = Number(settingsRow?.receipt_number_sequence || 1001);
       const receiptPrefix = settingsRow?.receipt_prefix || 'DARX-REC';
       const year = new Date().getFullYear();
       const receiptNumber = `${receiptPrefix}-${year}-${String(currentSeq).padStart(6, '0')}`;
-      await client.query(`UPDATE public.company_settings SET receipt_number_sequence = $1 WHERE id = 1`, [currentSeq + 1]);
+      await client.query(`UPDATE public.company_settings SET receipt_number_sequence = $1 WHERE id = 1`, [
+        currentSeq + 1,
+      ]);
 
       let customerAddress = txnRow.customer_address || 'Accra, Ghana';
       if (txnRow.customer_id) {
@@ -2937,17 +3833,38 @@ class PostgresRepository implements DatabaseRepository {
         if (custRes.rows[0]?.address) customerAddress = customerAddress || custRes.rows[0].address;
       }
 
-      const paymentLegacyId = `pay_${Date.now()}`;
-      const receiptLegacyId = `rec_${Date.now()}`;
-      const previousPaid = Number(txnRow.amount_paid || 0);
-      const newCumulativePaid = previousPaid + payAmount;
-      const newRemainingBalance = Math.max(0, Number(txnRow.grand_total) - newCumulativePaid);
-      let paymentStatus = 'Partially Paid';
-      if (newRemainingBalance <= 0.001) paymentStatus = 'Paid';
-      else if (newCumulativePaid <= 0) paymentStatus = 'Unpaid';
+      const payAmount = Number(payRow.amount || 0);
+      const allTxnPaysRes = await client.query(
+        `SELECT id, amount, payment_type, created_at FROM public.payments
+         WHERE transaction_id = $1 AND payment_type <> 'Refund'
+         ORDER BY created_at ASC`,
+        [txnRow.id]
+      );
+      let cumulativeAtPayment = 0;
+      let foundInList = false;
+      for (const p of allTxnPaysRes.rows) {
+        cumulativeAtPayment += Number(p.amount || 0);
+        if (p.id === payRow.id) {
+          foundInList = true;
+          break;
+        }
+      }
+      if (!foundInList) {
+        cumulativeAtPayment = Number(txnRow.amount_paid || payAmount);
+      }
+      const previousPaid = Math.max(0, cumulativeAtPayment - payAmount);
+      const remainingBalance = Math.max(0, Number(txnRow.grand_total || 0) - cumulativeAtPayment);
+      let receiptStatus = 'Partially Paid';
+      if (remainingBalance <= 0.001) receiptStatus = 'Paid';
+      else if (cumulativeAtPayment <= 0) receiptStatus = 'Unpaid';
 
-      const method = paymentMethod || 'Cash';
-      const type = paymentType || (newRemainingBalance <= 0.001 ? 'Full Payment' : previousPaid === 0 ? 'Deposit' : 'Instalment');
+      const safeTxnDateStr = normalizeDateOnly(
+        txnRow.transaction_date,
+        safeIsoTimestamp(txnRow.created_at).slice(0, 10)
+      );
+      const receiptIssueDate = safeIsoTimestamp(payRow.created_at);
+      const paymentPublicId = payRow.legacy_id || payRow.id;
+      const receiptLegacyId = `rec_${Date.now()}`;
 
       const receiptSnapshot = {
         company: {
@@ -2975,7 +3892,7 @@ class PostgresRepository implements DatabaseRepository {
         },
         transaction: {
           reference: txnRow.reference,
-          transactionDate: txnRow.transaction_date ? String(txnRow.transaction_date).slice(0, 10) : new Date(txnRow.created_at).toISOString().slice(0, 10),
+          transactionDate: safeTxnDateStr,
           items: txnItems,
           subtotal: Number(txnRow.subtotal),
           discountAmount: Number(txnRow.discount_amount),
@@ -2985,66 +3902,67 @@ class PostgresRepository implements DatabaseRepository {
           orderStatus: txnRow.order_status,
         },
         payment: {
-          paymentId: paymentLegacyId,
+          paymentId: paymentPublicId,
           amountPaidThisReceipt: payAmount,
-          cumulativePaid: newCumulativePaid,
+          cumulativePaid: cumulativeAtPayment,
           previousPaid,
-          remainingBalance: newRemainingBalance,
-          paymentMethod: method,
-          paymentType: type,
-          paymentStatus,
+          remainingBalance,
+          paymentMethod: payRow.payment_method,
+          paymentType: payRow.payment_type,
+          paymentStatus: receiptStatus,
         },
       };
 
-      const receiptIssueDate = paymentDate
-        ? new Date(paymentDate).toISOString()
-        : txnRow.transaction_date
-        ? new Date(String(txnRow.transaction_date).slice(0, 10) + 'T12:00:00Z').toISOString()
-        : new Date().toISOString();
-
       const receiptNotes =
-        referenceNote ||
-        (newRemainingBalance === 0
+        (notes && notes.trim()) ||
+        payRow.reference_note ||
+        (remainingBalance <= 0.001
           ? 'Full payment completed.'
-          : `Balance of ${txnRow.currency} ${newRemainingBalance.toFixed(2)} remaining.`);
+          : `Balance of ${txnRow.currency} ${remainingBalance.toFixed(2)} remaining.`);
 
       const recIns = await client.query(
         `INSERT INTO public.receipts (
-          legacy_id, receipt_number, transaction_id, transaction_legacy_id, payment_legacy_id,
+          legacy_id, receipt_number, transaction_id, transaction_legacy_id, payment_id, payment_legacy_id,
           customer_id, customer_legacy_id, amount, currency, payment_method, payment_type,
           balance_remaining, issue_date, staff_id, staff_legacy_id, staff_name, snapshot, notes, status
         ) VALUES (
-          $1, $2, $3, $4, $5,
-          $6, $7, $8, $9, $10, $11,
-          $12, $13::timestamptz, $14, $15, $16, $17::jsonb, $18, $19
+          $1, $2, $3, $4, $5, $6,
+          $7, $8, $9, $10, $11, $12,
+          $13, $14::timestamptz, $15, $16, $17, $18::jsonb, $19, $20
         ) RETURNING *`,
         [
           receiptLegacyId,
           receiptNumber,
           txnRow.id,
           txnRow.legacy_id || txnRow.id,
-          paymentLegacyId,
+          payRow.id,
+          paymentPublicId,
           txnRow.customer_id,
           txnRow.customer_legacy_id || '',
           payAmount,
-          txnRow.currency,
-          method,
-          type,
-          newRemainingBalance,
+          payRow.currency || txnRow.currency,
+          payRow.payment_method,
+          payRow.payment_type,
+          remainingBalance,
           receiptIssueDate,
           actor.profileUuid || null,
           actor.id,
           actor.name,
           JSON.stringify(receiptSnapshot),
           receiptNotes,
-          paymentStatus,
+          receiptStatus,
         ]
       );
       const receiptUuid = recIns.rows[0].id;
 
       for (const item of txnItems) {
         const prodUuid = item.productId
-          ? (await client.query(`SELECT id FROM public.products_services WHERE legacy_id = $1 OR id::text = $1 LIMIT 1`, [item.productId])).rows[0]?.id || null
+          ? (
+              await client.query(
+                `SELECT id FROM public.products_services WHERE legacy_id = $1 OR id::text = $1 LIMIT 1`,
+                [item.productId]
+              )
+            ).rows[0]?.id || null
           : null;
         await client.query(
           `INSERT INTO public.receipt_items (receipt_id, product_id, name, description, category, quantity, unit_price, line_total)
@@ -3053,87 +3971,30 @@ class PostgresRepository implements DatabaseRepository {
         );
       }
 
-      const payIns = await client.query(
-        `INSERT INTO public.payments (
-          legacy_id, transaction_id, transaction_legacy_id, transaction_reference,
-          customer_id, customer_legacy_id, customer_name, receipt_id, receipt_number,
-          amount, currency, exchange_rate_snapshot, payment_method, payment_type,
-          reference_note, staff_id, staff_legacy_id, staff_name
-        ) VALUES (
-          $1, $2, $3, $4,
-          $5, $6, $7, $8, $9,
-          $10, $11, $12, $13, $14,
-          $15, $16, $17, $18
-        ) RETURNING *`,
-        [
-          paymentLegacyId,
-          txnRow.id,
-          txnRow.legacy_id || txnRow.id,
-          txnRow.reference,
-          txnRow.customer_id,
-          txnRow.customer_legacy_id || '',
-          txnRow.customer_name,
-          receiptUuid,
-          receiptNumber,
-          payAmount,
-          txnRow.currency,
-          Number(txnRow.exchange_rate_snapshot || 1),
-          method,
-          type,
-          referenceNote || '',
-          actor.profileUuid || null,
-          actor.id,
-          actor.name,
-        ]
+      const payUpd = await client.query(
+        `UPDATE public.payments SET receipt_id = $1, receipt_number = $2 WHERE id = $3 RETURNING *`,
+        [receiptUuid, receiptNumber, payRow.id]
       );
 
-      const updTxnRes = await client.query(
-        `UPDATE public.transactions SET amount_paid = $1, outstanding_balance = $2, payment_status = $3 WHERE id = $4 RETURNING *`,
-        [newCumulativePaid, newRemainingBalance, paymentStatus, txnRow.id]
-      );
-
-      await this.insertAudit(
-        client,
-        actor,
-        'PAYMENT_RECORDED',
-        'PAYMENT',
-        `Recorded ${type} of ${txnRow.currency} ${payAmount.toFixed(2)} on ${txnRow.reference}. Receipt: ${receiptNumber}. Outstanding: ${txnRow.currency} ${newRemainingBalance.toFixed(2)}`,
-        paymentLegacyId
-      );
       await this.insertAudit(
         client,
         actor,
         'RECEIPT_ISSUED',
         'RECEIPT',
-        `Issued official receipt ${receiptNumber} for ${txnRow.customer_name}`,
+        `Issued official receipt ${receiptNumber} for payment ${paymentPublicId} (${txnRow.customer_name})`,
         receiptLegacyId
       );
       await client.query('COMMIT');
 
-      const mappedTxn = (await this.mapTransactions([updTxnRes.rows[0]]))[0];
       return {
-        payment: {
-          id: paymentLegacyId,
-          transactionId: txnRow.legacy_id || txnRow.id,
-          transactionReference: txnRow.reference,
-          customerId: txnRow.customer_legacy_id || txnRow.customer_id || '',
-          customerName: txnRow.customer_name,
-          receiptId: receiptLegacyId,
-          receiptNumber,
-          amount: payAmount,
-          currency: txnRow.currency,
-          paymentMethod: method,
-          paymentType: type,
-          referenceNote: referenceNote || '',
-          staffId: actor.id,
-          staffName: actor.name,
-          createdAt: new Date(payIns.rows[0].created_at).toISOString(),
-        },
         receipt: this.mapReceiptRow(recIns.rows[0]),
-        transaction: mappedTxn,
+        payment: this.mapPaymentRow(payUpd.rows[0], receiptLegacyId),
       };
-    } catch (err) {
-      await client.query('ROLLBACK');
+    } catch (err: any) {
+      await client.query('ROLLBACK').catch(() => {});
+      if (err?.code === '23505') {
+        throw new AppError('An official receipt has already been generated for this payment.', 409);
+      }
       throw err;
     } finally {
       client.release();
@@ -3141,28 +4002,36 @@ class PostgresRepository implements DatabaseRepository {
   }
 
   private mapReceiptRow(r: any) {
+    const createdIso = safeIsoTimestamp(r.created_at);
+    const snapshot = r.snapshot && typeof r.snapshot === 'object' ? { ...r.snapshot } : r.snapshot;
+    if (snapshot?.transaction) {
+      snapshot.transaction = {
+        ...snapshot.transaction,
+        transactionDate: normalizeDateOnly(snapshot.transaction.transactionDate, createdIso.slice(0, 10)),
+      };
+    }
     return {
       id: r.legacy_id || r.id,
       receiptNumber: r.receipt_number,
       transactionId: r.transaction_legacy_id || r.transaction_id || '',
-      paymentId: r.payment_legacy_id || '',
+      paymentId: r.payment_legacy_id || r.payment_id || '',
       amount: Number(r.amount),
       currency: r.currency,
       balanceRemaining: Number(r.balance_remaining),
-      issueDate: new Date(r.issue_date).toISOString(),
+      issueDate: safeIsoTimestamp(r.issue_date, createdIso),
       staffId: r.staff_legacy_id || r.staff_id || '',
       staffName: r.staff_name || '',
-      snapshot: r.snapshot,
+      snapshot,
       notes: r.notes || '',
       status: r.status,
       voidReason: r.void_reason || undefined,
-      voidedAt: r.voided_at ? new Date(r.voided_at).toISOString() : undefined,
+      voidedAt: r.voided_at ? safeIsoTimestamp(r.voided_at) : undefined,
       voidedBy: r.voided_by || undefined,
       clearedFromView: Boolean(r.cleared_from_view),
       isArchived: Boolean(r.is_archived),
-      archivedAt: r.archived_at ? new Date(r.archived_at).toISOString() : undefined,
+      archivedAt: r.archived_at ? safeIsoTimestamp(r.archived_at) : undefined,
       archivedBy: r.archived_by || undefined,
-      createdAt: new Date(r.created_at).toISOString(),
+      createdAt: createdIso,
     };
   }
 
@@ -3699,7 +4568,7 @@ function computeReportsPayload(
       refunds,
       netCashReceived,
       transactionsCount: txnsForCur.length,
-      receiptsCount: paymentsForCur.length,
+      receiptsCount: paymentsForCur.filter((p) => Boolean(p.receiptId)).length,
     };
   }
 
@@ -3730,28 +4599,86 @@ function computeReportsPayload(
 
 let cachedRepo: DatabaseRepository | null = null;
 let lastPgCheck = 0;
+let lastLoggedPgError: string | null = null;
+let bootstrapPromise: Promise<boolean> | null = null;
+let migrationsSyncedOnBoot = false;
 
 export async function getRepository(): Promise<DatabaseRepository> {
   if (isPostgresConfigured()) {
     const now = Date.now();
     if (cachedRepo?.getMode() === 'postgres') return cachedRepo;
-    if (now - lastPgCheck > 10000) {
+    if (now - lastPgCheck > 5000 || !cachedRepo) {
       lastPgCheck = now;
+      const schemaStatus = await verifyPostgresSchema();
       const pool = getPgPool();
-      if (pool) {
-        const schemaStatus = await verifyPostgresSchema();
-        if (schemaStatus.connected && schemaStatus.existingTables.includes('company_settings')) {
+
+      if (schemaStatus.connected && pool) {
+        if (!schemaStatus.existingTables.includes('company_settings')) {
+          if (!bootstrapPromise) {
+            bootstrapPromise = runFullSupabaseBootstrap(pool)
+              .then(() => true)
+              .catch((err: any) => {
+                const errMsg = err?.message || 'Bootstrap migration failed.';
+                if (lastLoggedPgError !== errMsg) {
+                  lastLoggedPgError = errMsg;
+                  console.error('[DB] Automatic Supabase schema bootstrap failed:', errMsg);
+                }
+                return false;
+              })
+              .finally(() => {
+                bootstrapPromise = null;
+              });
+          }
+          await bootstrapPromise;
+          const postStatus = await verifyPostgresSchema();
+          if (postStatus.connected && postStatus.existingTables.includes('company_settings')) {
+            migrationsSyncedOnBoot = true;
+            await linkPrimaryAdminAccount(getPgPool() || pool).catch((err: any) => {
+              console.warn('[Auth Sync] Primary admin link warning:', err?.message || err);
+            });
+            const pgRepo = new PostgresRepository(getPgPool() || pool);
+            cachedRepo = pgRepo;
+            lastLoggedPgError = null;
+            console.log('[DB] Connected to Supabase PostgreSQL production database.');
+            return pgRepo;
+          }
+        } else {
+          if (!migrationsSyncedOnBoot || !schemaStatus.existingTables.includes('staff_access_requests')) {
+            await runSqlMigrations(pool)
+              .then(() => {
+                migrationsSyncedOnBoot = true;
+              })
+              .catch((err: any) => {
+                console.warn('[Migrations] Incremental SQL migration warning:', err?.message || err);
+              });
+          }
+          await linkPrimaryAdminAccount(pool).catch((err: any) => {
+            console.warn('[Auth Sync] Primary admin link warning:', err?.message || err);
+          });
           const pgRepo = new PostgresRepository(pool);
           cachedRepo = pgRepo;
+          lastLoggedPgError = null;
           console.log('[DB] Connected to Supabase PostgreSQL production database.');
           return pgRepo;
         }
-        console.warn(
-          '[DB] DATABASE_URL is set, but schema is not ready yet; using JSON fallback until migrations are applied:',
-          schemaStatus.error || 'Missing tables'
-        );
       }
+
+      cachedRepo = null;
+      const reason = schemaStatus.error || 'PostgreSQL schema unavailable.';
+      if (lastLoggedPgError !== reason) {
+        lastLoggedPgError = reason;
+        console.error('[DB] PostgreSQL connection failed (strict mode — no JSON fallback):', reason);
+      }
+      throw new AppError(
+        'PostgreSQL database connection unavailable. Operational actions cannot fall back to local JSON storage.',
+        503
+      );
     }
+
+    throw new AppError(
+      'PostgreSQL database connection unavailable. Operational actions cannot fall back to local JSON storage.',
+      503
+    );
   }
   if (!cachedRepo) {
     cachedRepo = new JsonFileRepository();

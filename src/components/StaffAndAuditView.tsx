@@ -1,6 +1,14 @@
-import React, { useState, useEffect } from 'react';
-import { User, AuditLog, UserRole, SystemRole, PermissionDefinition } from '../types';
+import React, { useState, useEffect, useCallback } from 'react';
+import {
+  User,
+  AuditLog,
+  UserRole,
+  SystemRole,
+  StaffAccessRequest,
+} from '../types';
 import { api } from '../services/api';
+import { PasswordInput } from './PasswordInput';
+import { formatGhanaDate, formatGhanaDateTime } from '../utils/date';
 import {
   DEFAULT_SYSTEM_ROLES,
   PERMISSION_DEFINITIONS,
@@ -60,10 +68,26 @@ export const StaffAndAuditView: React.FC<StaffAndAuditViewProps> = ({
   const [formEmail, setFormEmail] = useState('');
   const [formRole, setFormRole] = useState<UserRole>('staff');
   const [formPhone, setFormPhone] = useState('');
+  const [formDepartment, setFormDepartment] = useState('');
   const [formPassword, setFormPassword] = useState('');
+  const [formAuthMode, setFormAuthMode] = useState<'password' | 'invite' | 'later'>('password');
   const [formActive, setFormActive] = useState(true);
+  const [approvingRequestId, setApprovingRequestId] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  // Pending Onboarding Requests Queue
+  const [accessRequests, setAccessRequests] = useState<StaffAccessRequest[]>([]);
+  const [isLoadingRequests, setIsLoadingRequests] = useState(false);
+  const [resolvingRequestId, setResolvingRequestId] = useState<string | null>(null);
+
+  // Staff Auth Provisioning Modal State
+  const [userToProvision, setUserToProvision] = useState<User | null>(null);
+  const [provisionPassword, setProvisionPassword] = useState('');
+  const [provisionConfirmPassword, setProvisionConfirmPassword] = useState('');
+  const [provisionMode, setProvisionMode] = useState<'password' | 'invite'>('password');
+  const [isProvisioning, setIsProvisioning] = useState(false);
+  const [provisionError, setProvisionError] = useState<string | null>(null);
 
   // Staff Delete Modal State
   const [userToDelete, setUserToDelete] = useState<User | null>(null);
@@ -117,7 +141,7 @@ export const StaffAndAuditView: React.FC<StaffAndAuditViewProps> = ({
   const [isApplyingRetention, setIsApplyingRetention] = useState(false);
 
   // Load roles from backend
-  const fetchRoles = async () => {
+  const fetchRoles = useCallback(async () => {
     try {
       setIsLoadingRoles(true);
       const res = await api.getRoles();
@@ -130,11 +154,26 @@ export const StaffAndAuditView: React.FC<StaffAndAuditViewProps> = ({
     } finally {
       setIsLoadingRoles(false);
     }
-  };
+  }, []);
+
+  const fetchAccessRequests = useCallback(async () => {
+    try {
+      setIsLoadingRequests(true);
+      const res = await api.getAccessRequests();
+      if (Array.isArray(res.requests)) {
+        setAccessRequests(res.requests);
+      }
+    } catch {
+      // Non-admin users without staff:create/staff:view permission do not see queue
+    } finally {
+      setIsLoadingRequests(false);
+    }
+  }, []);
 
   useEffect(() => {
     fetchRoles();
-  }, []);
+    fetchAccessRequests();
+  }, [fetchRoles, fetchAccessRequests]);
 
   const showSuccess = (msg: string) => {
     setNotification({ type: 'success', message: msg });
@@ -159,10 +198,15 @@ export const StaffAndAuditView: React.FC<StaffAndAuditViewProps> = ({
     return first?.categoryLabel || category;
   };
 
-  // Check if current user has permission to manage roles
+  // Check if current user has permission to manage roles or provision staff login auth
   const canManageRoles =
     currentUser.role === 'admin' ||
     userHasPermission(currentUser, 'roles:manage_permissions', roles);
+
+  const canProvisionStaffAuth =
+    currentUser.role === 'admin' ||
+    (userHasPermission(currentUser, 'staff:create', roles) &&
+      userHasPermission(currentUser, 'staff:edit', roles));
 
   // Role Modal Handlers
   const openCreateRole = () => {
@@ -310,23 +354,58 @@ export const StaffAndAuditView: React.FC<StaffAndAuditViewProps> = ({
   // Staff Account Handlers
   const openAddUser = () => {
     setEditingUser(null);
+    setApprovingRequestId(null);
     setFormName('');
     setFormEmail('');
     setFormRole('staff');
     setFormPhone('');
+    setFormDepartment('');
     setFormPassword('');
+    setFormAuthMode('password');
     setFormActive(true);
     setFormError(null);
     setIsModalOpen(true);
   };
 
+  const openProvisionFromRequest = (reqItem: StaffAccessRequest) => {
+    setEditingUser(null);
+    setApprovingRequestId(reqItem.id);
+    setFormName(reqItem.fullName);
+    setFormEmail(reqItem.email);
+    setFormRole(reqItem.requestedRole || 'staff');
+    setFormPhone(reqItem.phone || '');
+    setFormDepartment(reqItem.department || '');
+    setFormPassword('');
+    setFormAuthMode('invite');
+    setFormActive(true);
+    setFormError(null);
+    setIsModalOpen(true);
+  };
+
+  const handleDeclineRequest = async (reqItem: StaffAccessRequest) => {
+    try {
+      setResolvingRequestId(reqItem.id);
+      await api.resolveAccessRequest(reqItem.id, 'decline', 'Declined by administrator');
+      showSuccess(`Access request from ${reqItem.fullName} declined.`);
+      await fetchAccessRequests();
+      onRefresh();
+    } catch (err: any) {
+      showError(err.message || 'Failed to decline access request.');
+    } finally {
+      setResolvingRequestId(null);
+    }
+  };
+
   const openEditUser = (u: User) => {
     setEditingUser(u);
+    setApprovingRequestId(null);
     setFormName(u.name);
     setFormEmail(u.email);
     setFormRole(u.role);
     setFormPhone(u.phone || '');
+    setFormDepartment(u.department || '');
     setFormPassword('');
+    setFormAuthMode('later');
     setFormActive(u.active);
     setFormError(null);
     setIsModalOpen(true);
@@ -334,9 +413,27 @@ export const StaffAndAuditView: React.FC<StaffAndAuditViewProps> = ({
 
   const handleSaveUser = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formName.trim() || !formEmail.trim()) {
+    const cleanedEmail = formEmail.trim().toLowerCase();
+    if (!formName.trim() || !cleanedEmail) {
       setFormError('Name and email address are required.');
       return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanedEmail)) {
+      setFormError('Please enter a valid staff email address.');
+      return;
+    }
+
+    if (!editingUser && formAuthMode === 'password') {
+      if (
+        formPassword.length < 8 ||
+        !/[A-Za-z]/.test(formPassword) ||
+        !/\d/.test(formPassword)
+      ) {
+        setFormError(
+          'Initial password must be at least 8 characters and include both letters and numbers.'
+        );
+        return;
+      }
     }
 
     try {
@@ -346,29 +443,89 @@ export const StaffAndAuditView: React.FC<StaffAndAuditViewProps> = ({
       if (editingUser) {
         await api.updateUser(editingUser.id, {
           name: formName.trim(),
+          email: cleanedEmail,
           role: formRole,
           phone: formPhone.trim(),
+          department: formDepartment.trim() || undefined,
           active: formActive,
         });
         showSuccess(`Staff member ${formName} updated.`);
       } else {
-        await api.createUser({
+        const inviteRedirectTo =
+          typeof window !== 'undefined' ? `${window.location.origin}/reset-password` : undefined;
+        const created = await api.createUser({
           name: formName.trim(),
-          email: formEmail.trim(),
+          email: cleanedEmail,
           role: formRole,
           phone: formPhone.trim(),
-          ...(formPassword.trim().length >= 8 ? { password: formPassword.trim() } : {}),
+          department: formDepartment.trim() || undefined,
+          ...(formAuthMode === 'password' ? { password: formPassword } : {}),
+          ...(formAuthMode === 'invite' ? { sendInvite: true, inviteRedirectTo } : {}),
+          ...(approvingRequestId ? { accessRequestId: approvingRequestId } : {}),
         });
-        showSuccess(`Staff account created for ${formName}.`);
+        showSuccess(created.message || `Staff account created for ${formName}.`);
       }
 
       onRefresh();
-      await fetchRoles();
+      await Promise.all([fetchRoles(), fetchAccessRequests()]);
       setIsModalOpen(false);
+      setApprovingRequestId(null);
     } catch (err: any) {
       setFormError(err.message || 'Failed to save staff account.');
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const openProvisionAuthModal = (u: User) => {
+    setUserToProvision(u);
+    setProvisionPassword('');
+    setProvisionConfirmPassword('');
+    setProvisionMode('password');
+    setProvisionError(null);
+  };
+
+  const handleProvisionAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!userToProvision) return;
+    setProvisionError(null);
+
+    if (provisionMode === 'password') {
+      if (
+        provisionPassword.length < 8 ||
+        !/[A-Za-z]/.test(provisionPassword) ||
+        !/\d/.test(provisionPassword)
+      ) {
+        setProvisionError(
+          'Password must be at least 8 characters and include both letters and numbers.'
+        );
+        return;
+      }
+      if (provisionPassword !== provisionConfirmPassword) {
+        setProvisionError('Password and Confirm Password do not match.');
+        return;
+      }
+    }
+
+    try {
+      setIsProvisioning(true);
+      const inviteRedirectTo =
+        typeof window !== 'undefined' ? `${window.location.origin}/reset-password` : undefined;
+      const res = await api.provisionStaffAuth(
+        userToProvision.id,
+        provisionMode === 'password'
+          ? { password: provisionPassword }
+          : { sendInvite: true, inviteRedirectTo }
+      );
+      showSuccess(res.message || `Login access provisioned for ${userToProvision.name}.`);
+      setUserToProvision(null);
+      setProvisionPassword('');
+      setProvisionConfirmPassword('');
+      onRefresh();
+    } catch (err: any) {
+      setProvisionError(err.message || 'Failed to provision staff authentication.');
+    } finally {
+      setIsProvisioning(false);
     }
   };
 
@@ -573,10 +730,94 @@ export const StaffAndAuditView: React.FC<StaffAndAuditViewProps> = ({
       </div>
 
       {/* ============================================================ */}
-      {/* TAB 1: Staff Accounts                                        */}
+      {/* TAB 1: Staff Accounts & Onboarding Requests                  */}
       {/* ============================================================ */}
       {activeTab === 'staff' && (
-        <div className="space-y-4">
+        <div className="space-y-6">
+          {canProvisionStaffAuth &&
+            accessRequests.filter((r) => r.status === 'pending').length > 0 && (
+              <div className="bg-[#141824] border border-[#d4af37]/40 rounded-xl p-5 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <h2 className="font-heading font-bold text-sm text-[#f5cf58] flex items-center gap-2">
+                      <Clock className="w-4 h-4 shrink-0" />
+                      <span>
+                        Pending Staff Access Requests (
+                        {accessRequests.filter((r) => r.status === 'pending').length})
+                      </span>
+                    </h2>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Review onboarding applications and provision verified credentials before granting login access.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {accessRequests
+                    .filter((r) => r.status === 'pending')
+                    .map((reqItem) => (
+                      <div
+                        key={reqItem.id}
+                        className="bg-[#181e2b] border border-slate-700/80 rounded-xl p-4 flex flex-col justify-between gap-3"
+                      >
+                        <div className="space-y-1.5 text-xs">
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <div className="font-bold text-slate-100">{reqItem.fullName}</div>
+                              <div className="font-mono text-[11px] text-slate-300">
+                                {reqItem.email}
+                              </div>
+                            </div>
+                            <span className="text-[11px] font-semibold text-[#f5cf58]">
+                              {getRoleDisplayName(reqItem.requestedRole)}
+                            </span>
+                          </div>
+
+                          <div className="text-[11px] text-slate-400 flex flex-wrap gap-x-3 gap-y-1 pt-1">
+                            {reqItem.phone && <span>Tel: {reqItem.phone}</span>}
+                            {reqItem.department && <span>Dept: {reqItem.department}</span>}
+                            <span>
+                              Requested {formatGhanaDate(reqItem.createdAt)}
+                            </span>
+                          </div>
+
+                          {reqItem.notes && (
+                            <p className="text-[11px] text-slate-300 bg-[#121620] border border-slate-800 rounded-lg p-2 mt-1.5 leading-relaxed">
+                              {reqItem.notes}
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
+                          <button
+                            type="button"
+                            disabled={resolvingRequestId === reqItem.id}
+                            onClick={() => handleDeclineRequest(reqItem)}
+                            className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-red-950/60 text-slate-300 hover:text-red-200 border border-slate-700 hover:border-red-700/50 text-xs font-semibold transition cursor-pointer disabled:opacity-50"
+                          >
+                            {resolvingRequestId === reqItem.id ? 'Declining...' : 'Decline'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openProvisionFromRequest(reqItem)}
+                            className="px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-[#d4af37] to-[#b38f24] hover:from-[#e5be42] text-[#12151b] font-bold text-xs shadow transition cursor-pointer"
+                          >
+                            Approve & Provision
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                </div>
+              </div>
+            )}
+
+          {isLoadingRequests && accessRequests.length === 0 && (
+            <div className="text-xs text-slate-400 flex items-center gap-2">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#d4af37]" />
+              <span>Checking staff onboarding requests...</span>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             {users.map((u) => {
               const isSelf = u.id === currentUser.id;
@@ -617,8 +858,10 @@ export const StaffAndAuditView: React.FC<StaffAndAuditViewProps> = ({
 
                     <div className="text-[11px] text-slate-400 pt-2 border-t border-slate-800/80 space-y-1">
                       <div className="flex justify-between">
-                        <span>Category:</span>
-                        <span className="text-slate-300">{roleObj?.category || 'Standard'}</span>
+                        <span>Department:</span>
+                        <span className="text-slate-300">
+                          {u.department || roleObj?.category || 'Standard'}
+                        </span>
                       </div>
                       <div className="flex justify-between">
                         <span>Account Status:</span>
@@ -626,11 +869,22 @@ export const StaffAndAuditView: React.FC<StaffAndAuditViewProps> = ({
                           {u.active ? 'Active & Authorized' : 'Deactivated'}
                         </span>
                       </div>
+                      <div className="flex justify-between">
+                        <span>Supabase Login:</span>
+                        <span
+                          className={
+                            u.hasAuthAccount
+                              ? 'text-emerald-400 font-medium'
+                              : 'text-amber-300 font-medium'
+                          }
+                        >
+                          {u.hasAuthAccount ? 'Auth Linked' : 'Not Provisioned'}
+                        </span>
+                      </div>
                     </div>
                   </div>
 
-                  <div className="pt-4 mt-3 border-t border-slate-800/80 flex items-center justify-between">
-                    {/* Fast Session Switcher for Testing */}
+                  <div className="pt-4 mt-3 border-t border-slate-800/80 flex items-center justify-between gap-2">
                     <button
                       onClick={() => onSwitchUser(u)}
                       disabled={isSelf || !u.active}
@@ -640,36 +894,57 @@ export const StaffAndAuditView: React.FC<StaffAndAuditViewProps> = ({
                           : 'bg-slate-800 hover:bg-[#d4af37] text-slate-300 hover:text-[#12151b]'
                       }`}
                     >
-                      {isSelf ? 'Current Session' : 'Switch Operator'}
+                      {isSelf ? 'Current Session' : 'Sign In As'}
                     </button>
 
-                    {canManageRoles && (
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          onClick={() => openEditUser(u)}
-                          className="p-1.5 text-slate-400 hover:text-[#f5cf58] bg-slate-800 rounded hover:bg-slate-700 transition"
-                          title="Edit Staff Member"
-                        >
-                          <Edit2 className="w-3.5 h-3.5" />
-                        </button>
+                    <div className="flex items-center gap-1.5">
+                      {canProvisionStaffAuth &&
+                        (u.role !== 'admin' || currentUser.role === 'admin') && (
+                          <button
+                            onClick={() => openProvisionAuthModal(u)}
+                            className={`p-1.5 rounded transition ${
+                              u.hasAuthAccount
+                                ? 'text-slate-400 hover:text-emerald-300 bg-slate-800 hover:bg-slate-700'
+                                : 'text-amber-300 hover:text-[#12151b] bg-amber-500/15 hover:bg-[#d4af37] border border-amber-500/30'
+                            }`}
+                            title={
+                              u.hasAuthAccount
+                                ? 'Reset / Manage Login Password'
+                                : 'Provision Supabase Login Credentials'
+                            }
+                          >
+                            <Key className="w-3.5 h-3.5" />
+                          </button>
+                        )}
 
-                        <button
-                          onClick={() => {
-                            setDeleteError(null);
-                            setUserToDelete(u);
-                          }}
-                          disabled={isSelf}
-                          className={`p-1.5 rounded transition ${
-                            isSelf
-                              ? 'text-slate-600 bg-slate-800/40 cursor-not-allowed'
-                              : 'text-slate-400 hover:text-red-400 bg-slate-800 hover:bg-red-950/40'
-                          }`}
-                          title={isSelf ? 'Cannot delete own active account' : 'Delete Staff Member'}
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    )}
+                      {canManageRoles && (
+                        <>
+                          <button
+                            onClick={() => openEditUser(u)}
+                            className="p-1.5 text-slate-400 hover:text-[#f5cf58] bg-slate-800 rounded hover:bg-slate-700 transition"
+                            title="Edit Staff Member"
+                          >
+                            <Edit2 className="w-3.5 h-3.5" />
+                          </button>
+
+                          <button
+                            onClick={() => {
+                              setDeleteError(null);
+                              setUserToDelete(u);
+                            }}
+                            disabled={isSelf}
+                            className={`p-1.5 rounded transition ${
+                              isSelf
+                                ? 'text-slate-600 bg-slate-800/40 cursor-not-allowed'
+                                : 'text-slate-400 hover:text-red-400 bg-slate-800 hover:bg-red-950/40'
+                            }`}
+                            title={isSelf ? 'Cannot delete own active account' : 'Delete Staff Member'}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </div>
                 </div>
               );
@@ -987,7 +1262,7 @@ export const StaffAndAuditView: React.FC<StaffAndAuditViewProps> = ({
                   {filteredLogs.map((log) => (
                     <tr key={log.id} className="hover:bg-slate-800/40 transition">
                       <td className="py-3 px-4 font-mono text-[11px] text-slate-400 whitespace-nowrap">
-                        {new Date(log.createdAt).toLocaleString()}
+                        {formatGhanaDateTime(log.createdAt)}
                       </td>
 
                       <td className="py-3 px-4 whitespace-nowrap">
@@ -1016,7 +1291,7 @@ export const StaffAndAuditView: React.FC<StaffAndAuditViewProps> = ({
                             <span className="font-bold text-[#f5cf58]">Admin Note:</span> {log.annotation}
                             <span className="block text-[9px] text-slate-400 mt-0.5">
                               Tag: {log.retentionTag || 'Standard Retention'} • By: {log.annotatedBy || 'Administrator'}
-                              {log.annotatedAt ? ` on ${new Date(log.annotatedAt).toLocaleString()}` : ''}
+                              {log.annotatedAt ? ` on ${formatGhanaDateTime(log.annotatedAt)}` : ''}
                             </span>
                           </div>
                         )}
@@ -1351,7 +1626,7 @@ export const StaffAndAuditView: React.FC<StaffAndAuditViewProps> = ({
               </button>
             </div>
 
-            <form onSubmit={handleSaveUser} className="p-5 space-y-4 text-xs overflow-y-auto">
+            <form onSubmit={handleSaveUser} autoComplete="off" className="p-5 space-y-4 text-xs overflow-y-auto">
               {formError && (
                 <div className="p-3 bg-red-950/70 border border-red-500/50 rounded-lg text-red-200 flex items-center gap-2">
                   <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
@@ -1363,8 +1638,10 @@ export const StaffAndAuditView: React.FC<StaffAndAuditViewProps> = ({
                 <label className="font-semibold text-slate-300 block mb-1">Staff Full Name *</label>
                 <input
                   type="text"
+                  name="staff_full_name"
+                  autoComplete="off"
                   required
-                  placeholder="e.g. Kwabena Mensah"
+                  placeholder="Enter staff member full name"
                   value={formName}
                   onChange={(e) => setFormName(e.target.value)}
                   className="w-full bg-[#181e2b] border border-slate-700 rounded-lg px-3 py-2 text-slate-100 focus:outline-none focus:border-[#d4af37]"
@@ -1372,16 +1649,22 @@ export const StaffAndAuditView: React.FC<StaffAndAuditViewProps> = ({
               </div>
 
               <div>
-                <label className="font-semibold text-slate-300 block mb-1">Email Address *</label>
+                <label className="font-semibold text-slate-300 block mb-1">Staff Email Address *</label>
                 <input
                   type="email"
+                  name="staff_email_manual"
+                  autoComplete="off"
                   required
-                  disabled={!!editingUser}
-                  placeholder="staff@daroyalxpress.com"
+                  placeholder="Enter staff member's real email address"
                   value={formEmail}
                   onChange={(e) => setFormEmail(e.target.value)}
-                  className="w-full bg-[#181e2b] border border-slate-700 rounded-lg px-3 py-2 text-slate-100 font-mono focus:outline-none focus:border-[#d4af37] disabled:opacity-50"
+                  className="w-full bg-[#181e2b] border border-slate-700 rounded-lg px-3 py-2 text-slate-100 font-mono focus:outline-none focus:border-[#d4af37]"
                 />
+                <p className="text-[10px] text-slate-400 mt-1">
+                  {editingUser
+                    ? 'Updating this email saves the staff profile and synchronizes their login email.'
+                    : 'Enter the exact staff email address used for system access and onboarding.'}
+                </p>
               </div>
 
               {/* Dynamic Role Selector Supporting All 15 Templates + Custom */}
@@ -1395,7 +1678,7 @@ export const StaffAndAuditView: React.FC<StaffAndAuditViewProps> = ({
                   className="w-full bg-[#181e2b] border border-slate-700 rounded-lg px-3 py-2 text-slate-100 focus:outline-none focus:border-[#d4af37]"
                 >
                   {roles
-                    .filter((r) => r.active || r.id === formRole)
+                    .filter((r) => (r.active || r.id === formRole) && (currentUser.role === 'admin' || r.id !== 'admin' || r.id === formRole))
                     .map((r) => (
                       <option key={r.id} value={r.id}>
                         {r.name} — {r.category} ({r.permissions.length} perms)
@@ -1407,30 +1690,83 @@ export const StaffAndAuditView: React.FC<StaffAndAuditViewProps> = ({
                 </p>
               </div>
 
-              <div>
-                <label className="font-semibold text-slate-300 block mb-1">Phone Number</label>
-                <input
-                  type="text"
-                  placeholder="+233 24 000 0000"
-                  value={formPhone}
-                  onChange={(e) => setFormPhone(e.target.value)}
-                  className="w-full bg-[#181e2b] border border-slate-700 rounded-lg px-3 py-2 text-slate-100 font-mono focus:outline-none focus:border-[#d4af37]"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="font-semibold text-slate-300 block mb-1">Phone Number</label>
+                  <input
+                    type="text"
+                    placeholder="+233 24 000 0000"
+                    value={formPhone}
+                    onChange={(e) => setFormPhone(e.target.value)}
+                    className="w-full bg-[#181e2b] border border-slate-700 rounded-lg px-3 py-2 text-slate-100 font-mono focus:outline-none focus:border-[#d4af37]"
+                  />
+                </div>
+                <div>
+                  <label className="font-semibold text-slate-300 block mb-1">Department</label>
+                  <input
+                    type="text"
+                    placeholder="e.g. Finance & Accounting"
+                    value={formDepartment}
+                    onChange={(e) => setFormDepartment(e.target.value)}
+                    className="w-full bg-[#181e2b] border border-slate-700 rounded-lg px-3 py-2 text-slate-100 focus:outline-none focus:border-[#d4af37]"
+                  />
+                </div>
               </div>
 
               {!editingUser && (
-                <div>
-                  <label className="font-semibold text-slate-300 block mb-1">
-                    Initial Sign-In Password (Optional, min 8 chars)
+                <div className="space-y-3 pt-1">
+                  <label className="font-semibold text-slate-300 block">
+                    Login Credential Provisioning
                   </label>
-                  <input
-                    type="password"
-                    minLength={8}
-                    placeholder="Used when Supabase Auth is connected"
-                    value={formPassword}
-                    onChange={(e) => setFormPassword(e.target.value)}
-                    className="w-full bg-[#181e2b] border border-slate-700 rounded-lg px-3 py-2 text-slate-100 focus:outline-none focus:border-[#d4af37]"
-                  />
+                  <div className="grid grid-cols-3 gap-2">
+                    {[
+                      { id: 'password', label: 'Set Password' },
+                      { id: 'invite', label: 'Email Invite' },
+                      { id: 'later', label: 'Profile Only' },
+                    ].map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setFormAuthMode(opt.id as 'password' | 'invite' | 'later')}
+                        className={`px-2.5 py-2 rounded-lg text-[11px] font-semibold border transition cursor-pointer ${
+                          formAuthMode === opt.id
+                            ? 'bg-[#d4af37]/20 border-[#d4af37] text-[#f5cf58]'
+                            : 'bg-[#181e2b] border-slate-700 text-slate-300 hover:border-slate-600'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {formAuthMode === 'password' && (
+                    <div>
+                      <label className="font-semibold text-slate-300 block mb-1">
+                        Initial Sign-In Password *
+                      </label>
+                      <PasswordInput
+                        required
+                        minLength={8}
+                        placeholder="Minimum 8 chars with letters & numbers"
+                        value={formPassword}
+                        onChange={(e) => setFormPassword(e.target.value)}
+                      />
+                    </div>
+                  )}
+
+                  {formAuthMode === 'invite' && (
+                    <div className="p-3 bg-[#181e2b] border border-slate-700 rounded-lg text-slate-300 text-[11px] leading-relaxed">
+                      Sends an official Supabase onboarding email to{' '}
+                      <span className="font-mono text-[#f5cf58]">{formEmail || 'this staff member'}</span>{' '}
+                      so they can set their own password securely.
+                    </div>
+                  )}
+
+                  {formAuthMode === 'later' && (
+                    <div className="p-3 bg-[#181e2b] border border-slate-700 rounded-lg text-slate-400 text-[11px] leading-relaxed">
+                      Creates the staff profile now; login credentials can be provisioned later from the staff directory.
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1764,6 +2100,146 @@ export const StaffAndAuditView: React.FC<StaffAndAuditViewProps> = ({
                 >
                   {isApplyingRetention ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4" />}
                   <span>Enforce Retention Policy</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ============================================================ */}
+      {/* MODAL 7: Provision / Update Staff Supabase Auth Login        */}
+      {/* ============================================================ */}
+      {userToProvision && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-black/80 backdrop-blur-sm">
+          <div className="relative w-full max-w-md bg-[#121620] border border-[#d4af37]/40 rounded-xl shadow-2xl flex flex-col my-auto">
+            <div className="p-4 sm:p-5 border-b border-slate-800 flex items-center justify-between bg-[#161c28] rounded-t-xl shrink-0">
+              <span className="font-brand font-bold text-base text-slate-100 flex items-center gap-2">
+                <Key className="w-4 h-4 text-[#f5cf58]" />
+                <span>
+                  {userToProvision.hasAuthAccount
+                    ? 'Update Staff Login Credentials'
+                    : 'Provision Staff Login Account'}
+                </span>
+              </span>
+              <button
+                onClick={() => setUserToProvision(null)}
+                disabled={isProvisioning}
+                className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleProvisionAuthSubmit} className="p-5 space-y-4 text-xs">
+              {provisionError && (
+                <div className="p-3 bg-red-950/75 border border-red-500/50 rounded-lg text-red-200 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                  <span>{provisionError}</span>
+                </div>
+              )}
+
+              <div className="p-3 bg-[#181e2b] rounded-lg border border-slate-700/60 space-y-1">
+                <div className="flex justify-between">
+                  <span className="text-slate-400">Staff Profile:</span>
+                  <span className="font-bold text-slate-100">{userToProvision.name}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-400">Login Email:</span>
+                  <span className="font-mono text-slate-200">{userToProvision.email}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-400">Assigned Role:</span>
+                  <span className="font-semibold uppercase text-amber-300">
+                    {getRoleDisplayName(userToProvision.role)}
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setProvisionMode('password')}
+                  className={`px-3 py-2 rounded-lg font-semibold border transition cursor-pointer ${
+                    provisionMode === 'password'
+                      ? 'bg-[#d4af37]/20 border-[#d4af37] text-[#f5cf58]'
+                      : 'bg-[#181e2b] border-slate-700 text-slate-300 hover:border-slate-600'
+                  }`}
+                >
+                  Set Initial Password
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setProvisionMode('invite')}
+                  className={`px-3 py-2 rounded-lg font-semibold border transition cursor-pointer ${
+                    provisionMode === 'invite'
+                      ? 'bg-[#d4af37]/20 border-[#d4af37] text-[#f5cf58]'
+                      : 'bg-[#181e2b] border-slate-700 text-slate-300 hover:border-slate-600'
+                  }`}
+                >
+                  Send Email Invite
+                </button>
+              </div>
+
+              {provisionMode === 'password' ? (
+                <div className="space-y-3">
+                  <div>
+                    <label className="font-semibold text-slate-300 block mb-1">
+                      New Login Password *
+                    </label>
+                    <PasswordInput
+                      required
+                      minLength={8}
+                      value={provisionPassword}
+                      onChange={(e) => setProvisionPassword(e.target.value)}
+                      placeholder="Minimum 8 chars with letters & numbers"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-semibold text-slate-300 block mb-1">
+                      Confirm Login Password *
+                    </label>
+                    <PasswordInput
+                      required
+                      minLength={8}
+                      value={provisionConfirmPassword}
+                      onChange={(e) => setProvisionConfirmPassword(e.target.value)}
+                      placeholder="Re-enter password"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="p-3 bg-slate-900/70 border border-slate-700 rounded-lg text-slate-300 leading-relaxed">
+                  Sends a secure Supabase password setup link to{' '}
+                  <strong className="font-mono text-amber-300">{userToProvision.email}</strong> and
+                  links its verified Auth ID to this profile.
+                </div>
+              )}
+
+              <div className="pt-2 flex items-center justify-end gap-3">
+                <button
+                  type="button"
+                  onClick={() => setUserToProvision(null)}
+                  disabled={isProvisioning}
+                  className="px-4 py-2 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isProvisioning}
+                  className="flex items-center gap-2 px-5 py-2.5 bg-gradient-to-r from-[#d4af37] to-[#b38f24] hover:from-[#e5be42] text-[#12151b] font-bold rounded-lg shadow transition disabled:opacity-50"
+                >
+                  {isProvisioning ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <CheckCircle className="w-4 h-4" />
+                  )}
+                  <span>
+                    {provisionMode === 'password'
+                      ? 'Save & Link Login'
+                      : 'Send Invite & Link'}
+                  </span>
                 </button>
               </div>
             </form>

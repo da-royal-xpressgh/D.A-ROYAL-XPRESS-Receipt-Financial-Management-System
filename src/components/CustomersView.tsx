@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Customer, Transaction, Receipt, CustomerCategory } from '../types';
 import { api } from '../services/api';
 import { OFFICIAL_COMPANY_INFO } from '../constants/company';
+import { formatGhanaDate, getTodayDateInput } from '../utils/date';
 import {
   Users,
   Search,
@@ -207,7 +208,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement('a');
     link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `DARX_Customers_${new Date().toISOString().slice(0, 10)}.csv`);
+    link.setAttribute('download', `DARX_Customers_${getTodayDateInput()}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -464,7 +465,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                             </span>
                           </div>
                           <div className="text-[11px] text-slate-400 mt-0.5">
-                            {new Date(t.createdAt).toLocaleDateString()} · Status: {t.orderStatus}
+                            {formatGhanaDate(t.transactionDate || t.createdAt)} · Status: {t.orderStatus}
                           </div>
                         </div>
 
@@ -513,7 +514,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                             </span>
                           </div>
                           <div className="text-[11px] text-slate-400 mt-0.5">
-                            {new Date(r.issueDate || r.createdAt || Date.now()).toLocaleDateString()} · Method: {r.snapshot?.payment?.paymentMethod || (r as any).paymentMethod || 'Settlement'} · Staff: {r.staffName || 'Staff'}
+                            {formatGhanaDate(r.issueDate || r.createdAt)} · Method: {r.snapshot?.payment?.paymentMethod || (r as any).paymentMethod || 'Settlement'} · Staff: {r.staffName || 'Staff'}
                           </div>
                         </div>
 

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   User,
   CompanySettings,
@@ -8,16 +8,18 @@ import {
   Payment,
   Receipt,
   AuditLog,
-  DeliveryLog,
+  SystemRole,
 } from './types';
 import { api, setActiveUserSession, getActiveUserSession, clearUserSession } from './services/api';
 import {
   initSupabaseClient,
-  signInWithSupabasePassword,
-  sendSupabasePasswordReset,
+  parseAuthUrlState,
   signOutSupabase,
 } from './lib/supabase';
+import { AuthPortal, type AuthRouteMode } from './components/AuthPortal';
+import { AuthModal } from './components/AuthModal';
 import { OFFICIAL_COMPANY_INFO } from './constants/company';
+import { DEFAULT_SYSTEM_ROLES, userHasPermission } from './constants/rolesAndPermissions';
 import { BrandLogo } from './components/BrandLogo';
 import { Dashboard } from './components/Dashboard';
 import { CustomersView } from './components/CustomersView';
@@ -50,15 +52,65 @@ import {
   ExternalLink,
   Loader2,
   RefreshCw,
-  Bell,
   CheckCircle2,
   LogOut,
-  UserCheck,
-  User as UserIcon,
   Bot,
   Download,
   Sparkles,
+  Lock,
+  ArrowLeft,
 } from 'lucide-react';
+
+export type AppTabId =
+  | 'dashboard'
+  | 'receipts'
+  | 'transactions'
+  | 'customers'
+  | 'products'
+  | 'reports'
+  | 'staff'
+  | 'settings'
+  | 'ai-assistant';
+
+const AUTH_PATHS: Record<AuthRouteMode, string> = {
+  login: '/login',
+  'forgot-password': '/forgot-password',
+  'reset-password': '/reset-password',
+  'create-account': '/create-account',
+};
+
+const TAB_PATHS: Record<AppTabId, string> = {
+  dashboard: '/dashboard',
+  receipts: '/receipts',
+  transactions: '/transactions',
+  customers: '/customers',
+  products: '/products',
+  reports: '/reports',
+  staff: '/staff',
+  settings: '/settings',
+  'ai-assistant': '/ai-assistant',
+};
+
+function parseRouteFromLocation(): {
+  authMode: AuthRouteMode | null;
+  tab: AppTabId | null;
+} {
+  if (typeof window === 'undefined') {
+    return { authMode: 'login', tab: null };
+  }
+  const path = window.location.pathname.toLowerCase().replace(/\/+$/, '') || '/';
+  for (const [mode, routePath] of Object.entries(AUTH_PATHS)) {
+    if (path === routePath) {
+      return { authMode: mode as AuthRouteMode, tab: null };
+    }
+  }
+  for (const [tabId, routePath] of Object.entries(TAB_PATHS)) {
+    if (path === routePath) {
+      return { authMode: null, tab: tabId as AppTabId };
+    }
+  }
+  return { authMode: null, tab: null };
+}
 
 export function formatUserRole(role?: string): string {
   if (!role) return 'Staff';
@@ -70,17 +122,98 @@ export function formatUserRole(role?: string): string {
     case 'staff':
       return 'Staff';
     default:
-      return role.charAt(0).toUpperCase() + role.slice(1);
+      return role
+        .split('_')
+        .filter(Boolean)
+        .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+        .join(' ');
+  }
+}
+
+export function canUserAccessTab(
+  tab: AppTabId,
+  user: User | null,
+  roles: SystemRole[]
+): boolean {
+  if (!user || !user.active) return false;
+  if (user.role === 'admin') return true;
+
+  switch (tab) {
+    case 'dashboard':
+    case 'ai-assistant':
+      return userHasPermission(user, 'dashboard:view', roles);
+    case 'receipts':
+      return userHasPermission(user, 'receipts:view', roles);
+    case 'transactions':
+      return userHasPermission(user, 'transactions:view', roles);
+    case 'customers':
+      return userHasPermission(user, 'customers:view', roles);
+    case 'products':
+      return (
+        userHasPermission(user, 'transactions:view', roles) ||
+        userHasPermission(user, 'transactions:create', roles) ||
+        userHasPermission(user, 'orders:manage', roles) ||
+        userHasPermission(user, 'settings:view', roles)
+      );
+    case 'reports':
+      return (
+        userHasPermission(user, 'reports:view', roles) ||
+        userHasPermission(user, 'finance:view_reports', roles)
+      );
+    case 'staff':
+      return (
+        userHasPermission(user, 'staff:view', roles) ||
+        userHasPermission(user, 'staff:create', roles) ||
+        userHasPermission(user, 'audit:view_logs', roles) ||
+        userHasPermission(user, 'roles:manage_permissions', roles)
+      );
+    case 'settings':
+      return (
+        userHasPermission(user, 'settings:view', roles) ||
+        userHasPermission(user, 'settings:edit_company', roles) ||
+        userHasPermission(user, 'settings:manage_currency', roles) ||
+        userHasPermission(user, 'settings:receipt_config', roles) ||
+        userHasPermission(user, 'settings:manage_integrations', roles) ||
+        userHasPermission(user, 'settings:manage_roles', roles)
+      );
+    default:
+      return false;
   }
 }
 
 export default function App() {
+  const initialParsedRoute = parseRouteFromLocation();
+  const initialAuthUrl = parseAuthUrlState();
+
   // Global State
   const [loading, setLoading] = useState(true);
   const [currentUser, setCurrentUser] = useState<User | null>(() => {
     return getActiveUserSession();
   });
   const [isOperatorModalOpen, setIsOperatorModalOpen] = useState(false);
+
+  // Auth portal route & password recovery state
+  const [authRouteMode, setAuthRouteMode] = useState<AuthRouteMode>(() => {
+    if (initialAuthUrl.isRecoveryFlow) return 'reset-password';
+    return initialParsedRoute.authMode || 'login';
+  });
+  const [isRecoveryMode, setIsRecoveryMode] = useState<boolean>(
+    () => initialAuthUrl.isRecoveryFlow
+  );
+  const [recoveryUrlError, setRecoveryUrlError] = useState<string | null>(() => {
+    if (initialAuthUrl.error || initialAuthUrl.errorDescription) {
+      return (
+        initialAuthUrl.errorDescription ||
+        'Your password reset link is invalid or has expired. Please request a new link.'
+      );
+    }
+    return null;
+  });
+  const [authInitialEmail, setAuthInitialEmail] = useState('');
+  const [authExternalError, setAuthExternalError] = useState<string | null>(null);
+  const [authExternalSuccess, setAuthExternalSuccess] = useState<string | null>(null);
+
+  const intendedTabRef = useRef<AppTabId | null>(initialParsedRoute.tab);
 
   const [settings, setSettings] = useState<CompanySettings>({
     companyName: OFFICIAL_COMPANY_INFO.companyName,
@@ -107,6 +240,7 @@ export default function App() {
   });
 
   const [users, setUsers] = useState<User[]>([]);
+  const [roles, setRoles] = useState<SystemRole[]>(DEFAULT_SYSTEM_ROLES);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [products, setProducts] = useState<ProductItem[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
@@ -115,9 +249,9 @@ export default function App() {
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
 
   // Navigation state
-  const [activeTab, setActiveTab] = useState<
-    'dashboard' | 'receipts' | 'transactions' | 'customers' | 'products' | 'reports' | 'staff' | 'settings' | 'ai-assistant'
-  >('dashboard');
+  const [activeTab, setActiveTab] = useState<AppTabId>(
+    () => initialParsedRoute.tab || 'dashboard'
+  );
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   // Modals state
@@ -130,72 +264,175 @@ export default function App() {
   const [isPWAInstallOpen, setIsPWAInstallOpen] = useState(false);
   const [isAIAssistantFloatingOpen, setIsAIAssistantFloatingOpen] = useState(false);
   const [isAIAssistantExpanded, setIsAIAssistantExpanded] = useState(false);
-  const [supabaseAuthEnabled, setSupabaseAuthEnabled] = useState(false);
-  const [loginEmail, setLoginEmail] = useState('');
-  const [loginPassword, setLoginPassword] = useState('');
-  const [authFormError, setAuthFormError] = useState<string | null>(null);
-  const [authFormSuccess, setAuthFormSuccess] = useState<string | null>(null);
-  const [isAuthenticating, setIsAuthenticating] = useState(false);
+  const [supabaseAuthEnabled, setSupabaseAuthEnabled] = useState(true);
 
   const { isInstallable, isStandalone, install } = usePWAInstall();
 
-  // Handle PWA manifest application shortcuts (?shortcut=create-receipt|customers|reports)
+  const updateBrowserPath = useCallback((nextPath: string, replace = false) => {
+    if (typeof window === 'undefined') return;
+    const currentPath = window.location.pathname.toLowerCase().replace(/\/+$/, '') || '/';
+    if (currentPath === nextPath) return;
+    try {
+      if (replace) {
+        window.history.replaceState(null, '', nextPath);
+      } else {
+        window.history.pushState(null, '', nextPath);
+      }
+    } catch {
+      // Ignore history API restrictions
+    }
+  }, []);
+
+  const navigateToTab = useCallback(
+    (tab: AppTabId, replace = false) => {
+      setActiveTab(tab);
+      updateBrowserPath(TAB_PATHS[tab], replace);
+    },
+    [updateBrowserPath]
+  );
+
+  const navigateToAuthMode = useCallback(
+    (mode: AuthRouteMode, replace = false) => {
+      setAuthRouteMode(mode);
+      if (mode !== 'reset-password') {
+        setIsRecoveryMode(false);
+        setRecoveryUrlError(null);
+      }
+      updateBrowserPath(AUTH_PATHS[mode], replace);
+    },
+    [updateBrowserPath]
+  );
+
+  // Handle PWA manifest shortcuts (?shortcut=create-receipt|customers|reports) & browser back/forward navigation
   useEffect(() => {
-    const applyShortcutFromUrl = () => {
+    const syncFromBrowserLocation = () => {
       if (typeof window === 'undefined') return;
+      const authUrl = parseAuthUrlState();
+      if (authUrl.isRecoveryFlow) {
+        setIsRecoveryMode(true);
+        setAuthRouteMode('reset-password');
+        if (authUrl.error || authUrl.errorDescription) {
+          setRecoveryUrlError(
+            authUrl.errorDescription ||
+              'Your password reset link is invalid or has expired.'
+          );
+        }
+        return;
+      }
+
+      const parsed = parseRouteFromLocation();
+      if (parsed.authMode) {
+        setAuthRouteMode(parsed.authMode);
+      }
+      if (parsed.tab) {
+        intendedTabRef.current = parsed.tab;
+        setActiveTab(parsed.tab);
+      }
+
       const params = new URLSearchParams(window.location.search);
       const shortcut = (params.get('shortcut') || params.get('tab') || '').toLowerCase();
       if (!shortcut) return;
 
+      let shortcutTab: AppTabId | null = null;
       if (shortcut === 'create-receipt' || shortcut === 'new-receipt') {
-        setActiveTab('transactions');
+        shortcutTab = 'transactions';
         setTriggerCreateTxn(true);
       } else if (shortcut === 'customers') {
-        setActiveTab('customers');
+        shortcutTab = 'customers';
       } else if (shortcut === 'reports') {
-        setActiveTab('reports');
+        shortcutTab = 'reports';
       } else if (shortcut === 'receipts') {
-        setActiveTab('receipts');
+        shortcutTab = 'receipts';
       } else if (shortcut === 'transactions') {
-        setActiveTab('transactions');
+        shortcutTab = 'transactions';
       } else if (shortcut === 'dashboard') {
-        setActiveTab('dashboard');
+        shortcutTab = 'dashboard';
+      }
+      if (shortcutTab) {
+        intendedTabRef.current = shortcutTab;
+        setActiveTab(shortcutTab);
       }
     };
 
-    applyShortcutFromUrl();
-    window.addEventListener('popstate', applyShortcutFromUrl);
-    return () => window.removeEventListener('popstate', applyShortcutFromUrl);
+    syncFromBrowserLocation();
+    window.addEventListener('popstate', syncFromBrowserLocation);
+    return () => window.removeEventListener('popstate', syncFromBrowserLocation);
   }, []);
 
-  // Fetch all system data
-  const loadSystemData = async () => {
+  // Fetch system state (strictly separating public auth vs authenticated data)
+  const loadSystemData = useCallback(async () => {
     try {
       const pubCfg = await api.getPublicConfig().catch(() => null);
+      const authEnabled = pubCfg ? Boolean(pubCfg.authEnabled) : true;
       if (pubCfg) {
-        setSupabaseAuthEnabled(Boolean(pubCfg.authEnabled));
+        setSupabaseAuthEnabled(authEnabled);
       }
 
-      const meRes = await api.getMe().catch((err) => {
-        if (pubCfg?.authEnabled) {
-          clearUserSession();
-          setCurrentUser(null);
-          setIsOperatorModalOpen(true);
-        }
-        return { user: pubCfg?.authEnabled ? null : currentUser };
-      });
+      // Fetch brand settings publicly so Login Portal shows custom logo & brand metadata
+      const publicSettingsPromise = api.getSettings().catch(() => null);
 
-      if (meRes.user) {
-        setCurrentUser(meRes.user);
-        setActiveUserSession(meRes.user);
-      } else if (pubCfg?.authEnabled) {
-        const settingsRes = await api.getSettings().catch(() => null);
+      const urlAuth = parseAuthUrlState();
+      if (urlAuth.isRecoveryFlow) {
+        const settingsRes = await publicSettingsPromise;
         if (settingsRes?.settings) setSettings(settingsRes.settings);
+        setIsRecoveryMode(true);
+        setAuthRouteMode('reset-password');
         return;
       }
 
+      const meRes = await api.getMe().catch(async (err: any) => {
+        if (authEnabled) {
+          clearUserSession();
+          setCurrentUser(null);
+          if (
+            err?.status === 403 ||
+            err?.code === 'PROFILE_NOT_FOUND' ||
+            err?.code === 'ACCOUNT_INACTIVE'
+          ) {
+            setAuthExternalError(err.message);
+            await signOutSupabase();
+          } else {
+            setAuthExternalError(null);
+          }
+        }
+        return { user: authEnabled ? null : getActiveUserSession() };
+      });
+
+      if (!meRes.user) {
+        const settingsRes = await publicSettingsPromise;
+        if (settingsRes?.settings) setSettings(settingsRes.settings);
+        setCurrentUser(null);
+        // Ensure URL lands directly on /login unless already on another auth page
+        const parsed = parseRouteFromLocation();
+        if (!parsed.authMode) {
+          updateBrowserPath('/login', true);
+          setAuthRouteMode('login');
+        }
+        return;
+      }
+
+      setAuthExternalError(null);
+      setAuthExternalSuccess(null);
+      setCurrentUser(meRes.user);
+      setActiveUserSession(meRes.user);
+
+      // Move away from /login or / onto protected workspace route
+      const parsed = parseRouteFromLocation();
+      if (parsed.authMode || !parsed.tab) {
+        const destination = intendedTabRef.current || 'dashboard';
+        intendedTabRef.current = null;
+        setActiveTab(destination);
+        updateBrowserPath(TAB_PATHS[destination], true);
+      }
+
+      const handleForbidden = <T,>(fallback: T) => (err: any): T => {
+        if (err?.status === 403) return fallback;
+        throw err;
+      };
+
       const [
         settingsRes,
+        rolesRes,
         usersRes,
         customersRes,
         productsRes,
@@ -204,17 +441,21 @@ export default function App() {
         receiptsRes,
         auditRes,
       ] = await Promise.all([
-        api.getSettings(),
-        api.getUsers(),
-        api.getCustomers(),
-        api.getProducts(),
-        api.getTransactions(),
-        api.getPayments(),
-        api.getReceipts(),
-        api.getAuditLogs(),
+        publicSettingsPromise.then((res) => res || api.getSettings()),
+        api.getRoles().catch(handleForbidden({ roles: DEFAULT_SYSTEM_ROLES, permissions: [] })),
+        api.getUsers().catch(handleForbidden({ users: [] })),
+        api.getCustomers().catch(handleForbidden({ customers: [] })),
+        api.getProducts().catch(handleForbidden({ products: [] })),
+        api.getTransactions().catch(handleForbidden({ transactions: [] })),
+        api.getPayments().catch(handleForbidden({ payments: [] })),
+        api.getReceipts().catch(handleForbidden({ receipts: [] })),
+        api.getAuditLogs().catch(handleForbidden({ auditLogs: [] })),
       ]);
 
       setSettings(settingsRes.settings);
+      if (Array.isArray(rolesRes.roles) && rolesRes.roles.length > 0) {
+        setRoles(rolesRes.roles);
+      }
       setUsers(usersRes.users);
       setCustomers(customersRes.customers);
       setProducts(productsRes.products);
@@ -223,7 +464,6 @@ export default function App() {
       setReceipts(receiptsRes.receipts);
       setAuditLogs(auditRes.auditLogs);
 
-      // Persist read-only UI snapshot for offline viewing (never used for writes)
       if (typeof window !== 'undefined') {
         try {
           localStorage.setItem(
@@ -239,12 +479,15 @@ export default function App() {
               syncedAt: new Date().toISOString(),
             })
           );
-        } catch (_) {}
+        } catch {
+          // Ignore storage quota issues
+        }
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error('Error loading enterprise state:', err);
-      // Restore read-only snapshot if app launched offline so shell stays navigable
-      if (typeof window !== 'undefined') {
+      const isBrowserOffline =
+        typeof navigator !== 'undefined' && navigator.onLine === false;
+      if (isBrowserOffline && typeof window !== 'undefined' && getActiveUserSession()) {
         try {
           const cachedRaw = localStorage.getItem('darx_readonly_snapshot');
           if (cachedRaw) {
@@ -257,12 +500,19 @@ export default function App() {
             if (Array.isArray(snap.payments)) setPayments(snap.payments);
             if (Array.isArray(snap.receipts)) setReceipts(snap.receipts);
           }
-        } catch (_) {}
+        } catch {
+          // Ignore malformed snapshot
+        }
+      } else {
+        setRefreshToast(
+          err?.message || 'Unable to synchronize with database server. Please verify connectivity.'
+        );
+        setTimeout(() => setRefreshToast(null), 5000);
       }
     } finally {
       setLoading(false);
     }
-  };
+  }, [updateBrowserPath]);
 
   const handleRefresh = async () => {
     if (isRefreshing) return;
@@ -271,7 +521,7 @@ export default function App() {
       await loadSystemData();
       setRefreshToast('System database synchronized successfully.');
       setTimeout(() => setRefreshToast(null), 3000);
-    } catch (err) {
+    } catch {
       setRefreshToast('Failed to refresh system database.');
       setTimeout(() => setRefreshToast(null), 3000);
     } finally {
@@ -284,6 +534,13 @@ export default function App() {
     initSupabaseClient().then((client) => {
       if (client) {
         const { data } = client.auth.onAuthStateChange((event) => {
+          if (event === 'PASSWORD_RECOVERY') {
+            setIsRecoveryMode(true);
+            setRecoveryUrlError(null);
+            setAuthRouteMode('reset-password');
+            updateBrowserPath('/reset-password', true);
+            return;
+          }
           if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'SIGNED_OUT') {
             loadSystemData();
           }
@@ -295,71 +552,23 @@ export default function App() {
     return () => {
       if (unsubscribe) unsubscribe();
     };
-  }, []);
+  }, [loadSystemData, updateBrowserPath]);
 
-  const handleSupabaseLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setAuthFormError(null);
-    setAuthFormSuccess(null);
-    if (!loginEmail.trim() || !loginPassword) {
-      setAuthFormError('Email and password are required.');
-      return;
-    }
-    try {
-      setIsAuthenticating(true);
-      const { session, error } = await signInWithSupabasePassword(loginEmail.trim(), loginPassword);
-      if (error || !session) {
-        setAuthFormError(error || 'Sign-in failed. Verify your credentials.');
-        return;
-      }
-      const loginRes = await api.login({});
-      if (loginRes.user) {
-        setCurrentUser(loginRes.user);
-        setActiveUserSession(loginRes.user);
-      }
-      setLoginPassword('');
-      setIsOperatorModalOpen(false);
-      await loadSystemData();
-    } catch (err: any) {
-      setAuthFormError(err?.message || 'Unable to verify staff account.');
-    } finally {
-      setIsAuthenticating(false);
-    }
-  };
-
-  const handleSupabasePasswordReset = async () => {
-    setAuthFormError(null);
-    setAuthFormSuccess(null);
-    if (!loginEmail.trim()) {
-      setAuthFormError('Enter your staff email address first to receive a password reset link.');
-      return;
-    }
-    try {
-      setIsAuthenticating(true);
-      const res = await sendSupabasePasswordReset(loginEmail.trim());
-      if (!res.ok) {
-        setAuthFormError(res.error || 'Could not send reset email.');
-        return;
-      }
-      setAuthFormSuccess(`Password reset email sent to ${loginEmail.trim()}.`);
-    } finally {
-      setIsAuthenticating(false);
-    }
-  };
-
-  const handleSwitchUser = async (user: User) => {
+  const handleSwitchUser = async (user: User, rememberMe = true) => {
     if (supabaseAuthEnabled) {
-      setLoginEmail(user.email);
-      setIsOperatorModalOpen(true);
-      setAuthFormError(null);
-      setAuthFormSuccess(null);
+      await signOutSupabase();
+      clearUserSession();
+      setCurrentUser(null);
+      setAuthInitialEmail(user.email);
+      setAuthExternalSuccess(`Enter password to sign in as ${user.name}.`);
+      navigateToAuthMode('login');
       return;
     }
     try {
       const res = await api.login({ userId: user.id });
       if (res.user) {
         setCurrentUser(res.user);
-        setActiveUserSession(res.user);
+        setActiveUserSession(res.user, rememberMe);
         setIsOperatorModalOpen(false);
         await loadSystemData();
       }
@@ -371,25 +580,43 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    setMobileMenuOpen(false);
+    setExportModalReceipt(null);
+    setDeliveryModalReceipt(null);
+    setRecordPaymentTxn(null);
+    setIsAIAssistantFloatingOpen(false);
+    setIsOperatorModalOpen(false);
     await signOutSupabase();
     clearUserSession();
     setCurrentUser(null);
-    setAuthFormError(null);
-    setAuthFormSuccess(null);
-    setIsOperatorModalOpen(true);
+    setUsers([]);
+    setCustomers([]);
+    setProducts([]);
+    setTransactions([]);
+    setPayments([]);
+    setReceipts([]);
+    setAuditLogs([]);
+    setAuthInitialEmail('');
+    setAuthExternalError(null);
+    setAuthExternalSuccess('You have signed out securely.');
+    intendedTabRef.current = null;
+    navigateToAuthMode('login', true);
   };
 
-  const handlePaymentSuccess = (receipt: Receipt, updatedTxn: Transaction) => {
-    setRecordPaymentTxn(null);
-    loadSystemData();
-    // Open receipt modal immediately so user can preview/export/deliver!
-    setExportModalReceipt(receipt);
-  };
-
-  const navItems = [
+  const allNavItems: Array<{
+    id: AppTabId;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    count?: number;
+  }> = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'receipts', label: 'Receipts History', icon: ReceiptIcon, count: receipts.length },
-    { id: 'transactions', label: 'Transactions & Orders', icon: CreditCard, count: transactions.length },
+    {
+      id: 'transactions',
+      label: 'Transactions & Orders',
+      icon: CreditCard,
+      count: transactions.length,
+    },
     { id: 'customers', label: 'Customers', icon: Users, count: customers.length },
     { id: 'products', label: 'Services Catalogue', icon: Briefcase, count: products.length },
     { id: 'reports', label: 'Financial Reports', icon: BarChart3 },
@@ -398,20 +625,77 @@ export default function App() {
     { id: 'settings', label: 'Company Settings', icon: Settings },
   ];
 
+  const visibleNavItems = allNavItems.filter((item) =>
+    canUserAccessTab(item.id, currentUser, roles)
+  );
+
+  const canCreateTransactions =
+    currentUser?.role === 'admin' ||
+    userHasPermission(currentUser, 'transactions:create', roles);
+
+  const canCreateReceipts =
+    currentUser?.role === 'admin' ||
+    userHasPermission(currentUser, 'receipts:create', roles);
+
+  const isCurrentTabAuthorized = canUserAccessTab(activeTab, currentUser, roles);
+
   if (loading) {
     return (
-      <div className="min-h-screen bg-[#0a0c10] flex flex-col items-center justify-center text-slate-100 p-4">
-        <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-[#1c222d] to-[#0c0f17] border border-[#d4af37]/60 flex items-center justify-center shadow-2xl mb-4 animate-pulse">
-          <span className="font-brand font-black text-xl text-[#f5cf58]">D·A</span>
+      <div className="min-h-screen bg-[#0c0f17] flex flex-col items-center justify-center text-slate-100 p-4">
+        <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-[#1c222d] to-[#0c0f17] border border-[#d4af37]/60 flex items-center justify-center shadow-2xl mb-4">
+          <span className="font-brand font-black text-lg text-[#f5cf58]">D·A</span>
         </div>
         <h1 className="font-brand font-bold text-lg text-slate-200 tracking-wider">
           D.A ROYAL XPRESS
         </h1>
-        <p className="text-xs text-amber-300/80 font-medium tracking-widest uppercase mt-1">
-          Initializing Enterprise Financial Engine...
+        <p className="text-xs text-slate-400 font-medium tracking-wide mt-1">
+          Verifying workspace session...
         </p>
         <Loader2 className="w-5 h-5 text-[#d4af37] animate-spin mt-4" />
       </div>
+    );
+  }
+
+  // Strict Authentication Gate: Unauthenticated users or recovery sessions land directly in AuthPortal
+  if (!currentUser || !currentUser.active || isRecoveryMode) {
+    return (
+      <>
+        <OfflineIndicator />
+        <AuthPortal
+          mode={isRecoveryMode ? 'reset-password' : authRouteMode}
+          onNavigateMode={(nextMode) => navigateToAuthMode(nextMode)}
+          settings={settings}
+          users={users}
+          supabaseAuthEnabled={supabaseAuthEnabled}
+          initialEmail={authInitialEmail}
+          externalError={authExternalError}
+          externalSuccess={authExternalSuccess}
+          recoveryUrlError={recoveryUrlError}
+          onClearExternalMessages={() => {
+            setAuthExternalError(null);
+            setAuthExternalSuccess(null);
+          }}
+          formatUserRole={formatUserRole}
+          onAuthSuccess={async (user, rememberMe) => {
+            setIsRecoveryMode(false);
+            setRecoveryUrlError(null);
+            setAuthExternalError(null);
+            setAuthExternalSuccess(null);
+            setActiveUserSession(user, rememberMe);
+            setCurrentUser(user);
+            const targetTab = intendedTabRef.current || 'dashboard';
+            intendedTabRef.current = null;
+            navigateToTab(targetTab, true);
+            await loadSystemData();
+          }}
+          onSwitchUserLocal={async (user, rememberMe) => {
+            await handleSwitchUser(user, rememberMe);
+            const targetTab = intendedTabRef.current || 'dashboard';
+            intendedTabRef.current = null;
+            navigateToTab(targetTab, true);
+          }}
+        />
+      </>
     );
   }
 
@@ -421,441 +705,445 @@ export default function App() {
       <div className="flex-1 flex flex-col lg:flex-row min-w-0">
         {/* Sidebar Navigation (Desktop) */}
         <aside className="hidden lg:flex lg:flex-col w-72 bg-[#10141e] border-r border-[#1e2638] shrink-0 min-h-screen">
-        {/* Brand Header */}
-        <div className="p-5 border-b border-[#1c2436]">
-          <BrandLogo logoUrl={settings.logoUrl} variant="sidebar" />
-        </div>
-
-        {/* Navigation Items */}
-        <nav className="p-3 space-y-1 flex-1 overflow-y-auto">
-          {navItems.map(({ id, label, icon: Icon, count }) => {
-            const isActive = activeTab === id;
-            return (
-              <button
-                key={id}
-                onClick={() => setActiveTab(id as any)}
-                className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-semibold transition ${
-                  isActive
-                    ? 'bg-gradient-to-r from-[#d4af37]/20 to-transparent border border-[#d4af37]/40 text-[#f5cf58] shadow-sm'
-                    : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]'
-                }`}
-              >
-                <div className="flex items-center gap-3">
-                  <Icon
-                    className={`w-4 h-4 ${isActive ? 'text-[#f5cf58]' : 'text-slate-400'}`}
-                  />
-                  <span>{label}</span>
-                </div>
-                {count !== undefined && (
-                  <span
-                    className={`text-[10px] font-mono px-2 py-0.5 rounded-full ${
-                      isActive ? 'bg-[#d4af37]/30 text-amber-200' : 'bg-slate-800 text-slate-400'
-                    }`}
-                  >
-                    {count}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </nav>
-
-        {/* Install Application Hub Button in Sidebar */}
-        <div className="px-3 py-2 border-t border-[#1c2436]/60">
-          <button
-            onClick={() => setIsPWAInstallOpen(true)}
-            className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-semibold bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 transition-all cursor-pointer group"
-          >
-            <div className="flex items-center gap-2.5">
-              <Download className="w-4 h-4 text-amber-400 group-hover:scale-110 transition-transform" />
-              <span>Install Application</span>
-            </div>
-            <span className="text-[9px] bg-amber-500/30 text-amber-200 px-1.5 py-0.5 rounded font-mono font-bold">
-              Multi-OS
-            </span>
-          </button>
-        </div>
-
-        {/* User Card & Active Role */}
-        <div className="p-4 border-t border-[#1c2436] bg-[#0d1017]">
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
-              Signed In Operator
-            </span>
-            {currentUser && (
-              <span
-                className={`text-[9px] font-bold uppercase px-2 py-0.5 rounded border tracking-wide ${
-                  currentUser.role === 'admin'
-                    ? 'bg-[#d4af37]/20 text-[#f5cf58] border-[#d4af37]/40'
-                    : currentUser.role === 'manager'
-                    ? 'bg-blue-950 text-blue-300 border-blue-800'
-                    : 'bg-slate-800 text-slate-300 border-slate-700'
-                }`}
-              >
-                {formatUserRole(currentUser.role)}
-              </span>
-            )}
+          {/* Brand Header */}
+          <div className="p-5 border-b border-[#1c2436]">
+            <BrandLogo logoUrl={settings.logoUrl} variant="sidebar" />
           </div>
 
-          {currentUser ? (
-            <>
-              <div className="font-semibold text-xs text-slate-100 truncate" title={currentUser.name}>
-                {currentUser.name}
-              </div>
-              <div className="text-[11px] text-slate-400 font-mono truncate" title={currentUser.email}>
-                {currentUser.email}
-              </div>
-            </>
-          ) : (
-            <div className="text-xs text-amber-400 font-medium italic">
-              Session ended. Please sign in as an operator.
-            </div>
-          )}
-
-          <div className="mt-3 pt-2.5 border-t border-slate-800/80 flex items-center justify-between gap-2">
-            <button
-              onClick={() => setIsOperatorModalOpen(true)}
-              className="flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#161c28] hover:bg-[#202738] text-slate-300 hover:text-white text-[11px] font-medium border border-slate-700 transition"
-              title="Switch to another registered operator"
-            >
-              <RefreshCw className="w-3 h-3 text-[#d4af37]" />
-              <span>Switch Operator</span>
-            </button>
-            {currentUser && (
-              <button
-                onClick={handleLogout}
-                className="px-2.5 py-1.5 rounded-lg bg-red-950/40 hover:bg-red-900/60 text-red-300 text-[11px] font-medium border border-red-800/50 transition flex items-center gap-1"
-                title="Log Out of this session"
-              >
-                <LogOut className="w-3 h-3" />
-                <span>Log Out</span>
-              </button>
-            )}
-          </div>
-        </div>
-      </aside>
-
-      {/* Main Content Area */}
-      <div className="flex-1 flex flex-col min-w-0">
-        {/* Top Navbar */}
-        <header className="h-16 bg-[#10141e]/90 backdrop-blur-md border-b border-[#1e2638] px-4 sm:px-6 flex items-center justify-between gap-4 sticky top-0 z-30">
-          <div className="flex items-center gap-3">
-            <button
-              onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-              className="lg:hidden p-2 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800"
-            >
-              {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
-            </button>
-
-            <div className="lg:hidden">
-              <BrandLogo logoUrl={settings.logoUrl} variant="compact" />
-            </div>
-
-            <div className="hidden sm:flex items-center gap-2 text-xs text-slate-400">
-              <span className="font-semibold text-slate-200 uppercase tracking-wide">
-                {navItems.find((n) => n.id === activeTab)?.label}
-              </span>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-3">
-            {/* Clickable Official Website Link (Section 1) */}
-            <a
-              href={settings.website || OFFICIAL_COMPANY_INFO.website}
-              target="_blank"
-              rel="noreferrer"
-              className="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#161c28] hover:bg-[#1f2738] border border-slate-700 text-slate-300 hover:text-amber-300 text-xs transition"
-              title="Official Website"
-            >
-              <Globe className="w-3.5 h-3.5 text-[#d4af37]" />
-              <span className="max-w-[210px] truncate">d-a-royal-xpress-technology...run.app</span>
-              <ExternalLink className="w-3 h-3 ml-0.5 text-slate-400" />
-            </a>
-
-            {/* Signed In Operator Pill / Quick Switch */}
-            <button
-              onClick={() => setIsOperatorModalOpen(true)}
-              className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-[#141824] hover:bg-[#1c2233] border border-slate-700/80 text-left transition"
-              title="Click to switch operator account"
-            >
-              <div className="w-6 h-6 rounded-full bg-gradient-to-br from-[#d4af37] to-[#8c701f] text-slate-900 font-black text-[10px] flex items-center justify-center shrink-0">
-                {currentUser ? currentUser.name.charAt(0) : '?'}
-              </div>
-              <div className="hidden sm:block">
-                <div className="text-xs font-bold text-slate-200 leading-tight">
-                  {currentUser ? currentUser.name : 'Sign In Required'}
-                </div>
-                <div className="text-[10px] text-amber-300/80 leading-tight">
-                  {currentUser ? formatUserRole(currentUser.role) : 'Offline'}
-                </div>
-              </div>
-            </button>
-
-            {/* Install PWA / App Hub Button */}
-            {!isStandalone && isInstallable && (
-              <button
-                onClick={install}
-                className="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 text-xs font-bold shadow transition cursor-pointer"
-                title="Install D.A ROYAL XPRESS directly as a standalone app"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>Install Now</span>
-              </button>
-            )}
-            <button
-              onClick={() => setIsPWAInstallOpen(true)}
-              className="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-750 border border-amber-500/30 text-amber-300 hover:text-amber-200 text-xs font-semibold transition cursor-pointer"
-              title={isStandalone ? 'Desktop & Mobile Installer Downloads' : 'Install D.A ROYAL XPRESS App (PC & Mobile)'}
-            >
-              <Download className="w-3.5 h-3.5 text-amber-400" />
-              <span>{isStandalone ? 'Installers' : 'Install App'}</span>
-            </button>
-
-            {/* AI Assistant Quick Nav Button */}
-            <button
-              onClick={() => setActiveTab('ai-assistant')}
-              className={`hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition border ${
-                activeTab === 'ai-assistant'
-                  ? 'bg-amber-500 text-slate-950 border-amber-400 font-bold'
-                  : 'bg-slate-800 hover:bg-slate-750 border-slate-700 text-slate-300 hover:text-white'
-              }`}
-              title="Open D.A ROYAL XPRESS AI Business Assistant"
-            >
-              <Bot className="w-3.5 h-3.5 text-amber-400" />
-              <span>AI Assistant</span>
-            </button>
-
-            <button
-              onClick={handleRefresh}
-              disabled={isRefreshing}
-              className={`p-2 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition ${
-                isRefreshing ? 'opacity-60 cursor-not-allowed' : ''
-              }`}
-              title="Sync & refresh system data"
-            >
-              <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin text-[#d4af37]' : ''}`} />
-            </button>
-
-            <button
-              onClick={() => {
-                setActiveTab('transactions');
-                setTriggerCreateTxn(true);
-              }}
-              className="flex items-center gap-1.5 px-3.5 py-1.5 bg-gradient-to-r from-[#d4af37] to-[#b38f24] hover:from-[#e5be42] text-[#12151b] font-bold text-xs rounded-lg shadow-md transition active:scale-95"
-              title="Open Receipt Creation Workflow"
-            >
-              <Plus className="w-4 h-4" />
-              <span className="hidden sm:inline">Issue Receipt</span>
-            </button>
-          </div>
-        </header>
-
-        {/* Global Toast Notification */}
-        {refreshToast && (
-          <div className="fixed top-20 right-6 z-50 p-3 bg-[#121622] border border-[#d4af37] text-slate-100 rounded-xl shadow-2xl flex items-center gap-2.5 text-xs animate-in fade-in slide-in-from-top-2">
-            <CheckCircle2 className="w-4 h-4 text-[#d4af37] shrink-0" />
-            <span className="font-medium">{refreshToast}</span>
-          </div>
-        )}
-
-        {/* Mobile Slide-out Menu */}
-        {mobileMenuOpen && (
-          <div className="lg:hidden bg-[#10141e] border-b border-[#1e2638] p-4 space-y-3 z-40">
-            {/* Quick Actions in Mobile Drawer */}
-            <div className="grid grid-cols-2 gap-2 pb-2 border-b border-slate-800">
-              <button
-                onClick={() => {
-                  setActiveTab('transactions');
-                  setTriggerCreateTxn(true);
-                  setMobileMenuOpen(false);
-                }}
-                className="flex items-center justify-center gap-1.5 px-3 py-2 bg-gradient-to-r from-[#d4af37] to-[#b38f24] text-[#12151b] font-bold text-xs rounded-lg shadow"
-              >
-                <Plus className="w-4 h-4" />
-                <span>Issue Receipt</span>
-              </button>
-              <button
-                onClick={() => {
-                  handleRefresh();
-                  setMobileMenuOpen(false);
-                }}
-                disabled={isRefreshing}
-                className="flex items-center justify-center gap-1.5 px-3 py-2 bg-slate-800 text-slate-200 hover:text-white text-xs font-semibold rounded-lg border border-slate-700"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin text-[#d4af37]' : ''}`} />
-                <span>Refresh Data</span>
-              </button>
-              <button
-                onClick={() => {
-                  setIsPWAInstallOpen(true);
-                  setMobileMenuOpen(false);
-                }}
-                className="flex items-center justify-center gap-1.5 px-3 py-2 bg-amber-500/10 text-amber-300 hover:text-amber-200 text-xs font-semibold rounded-lg border border-amber-500/30"
-              >
-                <Download className="w-3.5 h-3.5 text-amber-400" />
-                <span>Install PWA</span>
-              </button>
-              <button
-                onClick={() => {
-                  setActiveTab('ai-assistant');
-                  setMobileMenuOpen(false);
-                }}
-                className="flex items-center justify-center gap-1.5 px-3 py-2 bg-slate-800 hover:bg-slate-750 text-slate-200 text-xs font-semibold rounded-lg border border-slate-700"
-              >
-                <Bot className="w-3.5 h-3.5 text-amber-400" />
-                <span>AI Assistant</span>
-              </button>
-            </div>
-
-            <div className="space-y-1">
-            {navItems.map(({ id, label, icon: Icon, count }) => {
+          {/* Role-Filtered Navigation Items */}
+          <nav className="p-3 space-y-1 flex-1 overflow-y-auto">
+            {visibleNavItems.map(({ id, label, icon: Icon, count }) => {
               const isActive = activeTab === id;
               return (
                 <button
                   key={id}
-                  onClick={() => {
-                    setActiveTab(id as any);
-                    setMobileMenuOpen(false);
-                  }}
-                  className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-semibold transition ${
+                  onClick={() => navigateToTab(id)}
+                  className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-semibold transition cursor-pointer ${
                     isActive
-                      ? 'bg-[#d4af37] text-slate-900'
-                      : 'text-slate-300 hover:bg-slate-800'
+                      ? 'bg-gradient-to-r from-[#d4af37]/20 to-transparent border border-[#d4af37]/40 text-[#f5cf58] shadow-sm'
+                      : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]'
                   }`}
                 >
-                  <div className="flex items-center gap-3">
-                    <Icon className="w-4 h-4" />
-                    <span>{label}</span>
+                  <div className="flex items-center gap-3 min-w-0">
+                    <Icon
+                      className={`w-4 h-4 shrink-0 ${isActive ? 'text-[#f5cf58]' : 'text-slate-400'}`}
+                    />
+                    <span className="truncate">{label}</span>
                   </div>
                   {count !== undefined && (
-                    <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-slate-900/40">
+                    <span
+                      className={`text-[11px] font-mono tabular-nums ${
+                        isActive ? 'text-amber-200' : 'text-slate-500'
+                      }`}
+                    >
                       {count}
                     </span>
                   )}
                 </button>
               );
             })}
+          </nav>
+
+          {/* Install Application Hub Button */}
+          <div className="px-3 py-2 border-t border-[#1c2436]/60">
+            <button
+              onClick={() => setIsPWAInstallOpen(true)}
+              className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-semibold bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 transition-all cursor-pointer group"
+            >
+              <div className="flex items-center gap-2.5">
+                <Download className="w-4 h-4 text-amber-400 group-hover:scale-110 transition-transform" />
+                <span>Install Application</span>
+              </div>
+              <span className="text-[10px] text-amber-200/80 font-mono">Multi-OS</span>
+            </button>
+          </div>
+
+          {/* Authenticated Operator Profile */}
+          <div className="p-4 border-t border-[#1c2436] bg-[#0d1017]">
+            <div className="flex items-center justify-between mb-1.5 gap-2">
+              <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
+                Active Operator
+              </span>
+              <span className="text-[10px] font-semibold uppercase tracking-wide text-[#f5cf58] truncate">
+                {formatUserRole(currentUser.role)}
+              </span>
+            </div>
+
+            <div className="font-semibold text-xs text-slate-100 truncate" title={currentUser.name}>
+              {currentUser.name}
+            </div>
+            <div className="text-[11px] text-slate-400 font-mono truncate" title={currentUser.email}>
+              {currentUser.email}
+            </div>
+            {currentUser.department && (
+              <div className="text-[10px] text-slate-500 truncate mt-0.5">
+                {currentUser.department}
+              </div>
+            )}
+
+            <div className="mt-3 pt-2.5 border-t border-slate-800/80 flex items-center justify-between gap-2">
+              {!supabaseAuthEnabled && (
+                <button
+                  onClick={() => setIsOperatorModalOpen(true)}
+                  className="flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#161c28] hover:bg-[#202738] text-slate-300 hover:text-white text-[11px] font-medium border border-slate-700 transition cursor-pointer whitespace-nowrap"
+                >
+                  <RefreshCw className="w-3 h-3 text-[#d4af37]" />
+                  <span>Switch</span>
+                </button>
+              )}
+              <button
+                onClick={handleLogout}
+                className="flex-1 px-3 py-1.5 rounded-lg bg-red-950/40 hover:bg-red-900/60 text-red-300 text-[11px] font-medium border border-red-800/50 transition flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                title="Sign out of your session"
+              >
+                <LogOut className="w-3 h-3" />
+                <span>Sign Out</span>
+              </button>
             </div>
           </div>
-        )}
+        </aside>
 
-        {/* Main Routed View */}
-        <main className="p-4 sm:p-6 lg:p-8 flex-1 max-w-7xl mx-auto w-full">
-          {activeTab === 'dashboard' && (
-            <Dashboard
-              transactions={transactions}
-              payments={payments}
-              receipts={receipts}
-              customers={customers}
-              products={products}
-              settings={settings}
-              onNewTransaction={() => {
-                setActiveTab('transactions');
-                setTriggerCreateTxn(true);
-              }}
-              onViewReceipt={(r) => setExportModalReceipt(r)}
-              onViewTransaction={(t) => {
-                setActiveTab('transactions');
-              }}
-              onViewCustomer={(c) => {
-                setActiveTab('customers');
-              }}
-            />
-          )}
+        {/* Main Content Area */}
+        <div className="flex-1 flex flex-col min-w-0">
+          {/* Top Navbar */}
+          <header className="h-16 bg-[#10141e]/90 backdrop-blur-md border-b border-[#1e2638] px-4 sm:px-6 flex items-center justify-between gap-4 sticky top-0 z-30">
+            <div className="flex items-center gap-3">
+              <button
+                onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
+                className="lg:hidden p-2 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 cursor-pointer"
+                aria-label="Toggle navigation menu"
+              >
+                {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+              </button>
 
-          {activeTab === 'receipts' && (
-            <ReceiptsView
-              receipts={receipts}
-              settings={settings}
-              onRefresh={loadSystemData}
-              onViewReceipt={(r) => setExportModalReceipt(r)}
-              onDeliverReceipt={(r) => setDeliveryModalReceipt(r)}
-              userRole={currentUser?.role || 'staff'}
-            />
-          )}
+              <div className="lg:hidden">
+                <BrandLogo logoUrl={settings.logoUrl} variant="compact" />
+              </div>
 
-          {activeTab === 'transactions' && (
-            <TransactionsView
-              transactions={transactions}
-              customers={customers}
-              products={products}
-              payments={payments}
-              receipts={receipts}
-              settings={settings}
-              onRefresh={loadSystemData}
-              onRecordPayment={(txn) => setRecordPaymentTxn(txn)}
-              onViewReceipt={(r) => setExportModalReceipt(r)}
-              initialOpenCreate={triggerCreateTxn}
-              onResetInitialCreate={() => setTriggerCreateTxn(false)}
-              currentUser={currentUser || undefined}
-              userRole={currentUser?.role || 'staff'}
-            />
-          )}
+              <div className="hidden sm:flex items-center gap-2 text-xs text-slate-400">
+                <span className="font-semibold text-slate-200 uppercase tracking-wide">
+                  {allNavItems.find((n) => n.id === activeTab)?.label || 'Workspace'}
+                </span>
+              </div>
+            </div>
 
-          {activeTab === 'customers' && (
-            <CustomersView
-              customers={customers}
-              transactions={transactions}
-              receipts={receipts}
-              onRefresh={loadSystemData}
-              onViewReceipt={(r) => setExportModalReceipt(r)}
-              onViewTransaction={(t) => setActiveTab('transactions')}
-              userRole={currentUser?.role || 'staff'}
-            />
-          )}
+            <div className="flex items-center gap-2.5 sm:gap-3">
+              <a
+                href={settings.website || OFFICIAL_COMPANY_INFO.website}
+                target="_blank"
+                rel="noreferrer"
+                className="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#161c28] hover:bg-[#1f2738] border border-slate-700 text-slate-300 hover:text-amber-300 text-xs transition whitespace-nowrap"
+                title="Official Website"
+              >
+                <Globe className="w-3.5 h-3.5 text-[#d4af37]" />
+                <span className="max-w-[180px] truncate">Official Website</span>
+                <ExternalLink className="w-3 h-3 ml-0.5 text-slate-400" />
+              </a>
 
-          {activeTab === 'products' && (
-            <ProductsView
-              products={products}
-              settings={settings}
-              onRefresh={loadSystemData}
-              userRole={currentUser?.role || 'staff'}
-            />
-          )}
+              {/* Operator Identity Summary */}
+              <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-[#141824] border border-slate-800 text-left">
+                <div className="w-6 h-6 rounded-full bg-gradient-to-br from-[#d4af37] to-[#8c701f] text-slate-900 font-black text-[10px] flex items-center justify-center shrink-0">
+                  {currentUser.name.charAt(0)}
+                </div>
+                <div className="hidden sm:block min-w-0">
+                  <div className="text-xs font-bold text-slate-200 leading-tight truncate max-w-[140px]">
+                    {currentUser.name}
+                  </div>
+                  <div className="text-[10px] text-amber-300/80 leading-tight truncate max-w-[140px]">
+                    {formatUserRole(currentUser.role)}
+                  </div>
+                </div>
+              </div>
 
-          {activeTab === 'reports' && (
-            <ReportsView
-              transactions={transactions}
-              payments={payments}
-              receipts={receipts}
-              customers={customers}
-              products={products}
-              settings={settings}
-            />
-          )}
+              {!isStandalone && isInstallable && (
+                <button
+                  onClick={install}
+                  className="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 text-xs font-bold shadow transition cursor-pointer whitespace-nowrap"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Install Now</span>
+                </button>
+              )}
 
-          {activeTab === 'staff' && (
-            <StaffAndAuditView
-              users={users}
-              auditLogs={auditLogs}
-              currentUser={currentUser || {
-                id: '',
-                name: 'Guest / Signed Out',
-                email: '',
-                role: 'staff',
-                active: false,
-                createdAt: '',
-              }}
-              onRefresh={loadSystemData}
-              onSwitchUser={handleSwitchUser}
-            />
-          )}
+              <button
+                onClick={() => navigateToTab('ai-assistant')}
+                className={`hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition border cursor-pointer whitespace-nowrap ${
+                  activeTab === 'ai-assistant'
+                    ? 'bg-amber-500 text-slate-950 border-amber-400 font-bold'
+                    : 'bg-slate-800 hover:bg-slate-750 border-slate-700 text-slate-300 hover:text-white'
+                }`}
+                title="Open D.A ROYAL XPRESS AI Business Assistant"
+              >
+                <Bot className="w-3.5 h-3.5 text-amber-400" />
+                <span>AI Assistant</span>
+              </button>
 
-          {activeTab === 'settings' && (
-            <SettingsView
-              settings={settings}
-              onRefresh={loadSystemData}
-              userRole={currentUser?.role || 'staff'}
-            />
-          )}
+              <button
+                onClick={handleRefresh}
+                disabled={isRefreshing}
+                className={`p-2 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition cursor-pointer ${
+                  isRefreshing ? 'opacity-60 cursor-not-allowed' : ''
+                }`}
+                title="Sync & refresh system data"
+                aria-label="Sync and refresh system data"
+              >
+                <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin text-[#d4af37]' : ''}`} />
+              </button>
 
-          {activeTab === 'ai-assistant' && (
-            <div className="max-w-5xl mx-auto w-full">
-              <AIAssistantView onBackToDashboard={() => setActiveTab('dashboard')} />
+              {canCreateTransactions && (
+                <button
+                  onClick={() => {
+                    navigateToTab('transactions');
+                    setTriggerCreateTxn(true);
+                  }}
+                  className="flex items-center gap-1.5 px-3.5 py-1.5 bg-gradient-to-r from-[#d4af37] to-[#b38f24] hover:from-[#e5be42] text-[#12151b] font-bold text-xs rounded-lg shadow-md transition active:scale-95 cursor-pointer whitespace-nowrap"
+                  title="Create New Transaction & Service Order"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span className="hidden sm:inline">New Transaction</span>
+                </button>
+              )}
+
+              <button
+                onClick={handleLogout}
+                className="lg:hidden p-2 text-red-300 hover:text-red-200 rounded-lg hover:bg-red-950/40 transition cursor-pointer"
+                title="Sign Out"
+                aria-label="Sign Out"
+              >
+                <LogOut className="w-4 h-4" />
+              </button>
+            </div>
+          </header>
+
+          {/* Global Toast Notification */}
+          {refreshToast && (
+            <div className="fixed top-20 right-6 z-50 p-3 bg-[#121622] border border-[#d4af37] text-slate-100 rounded-xl shadow-2xl flex items-center gap-2.5 text-xs">
+              <CheckCircle2 className="w-4 h-4 text-[#d4af37] shrink-0" />
+              <span className="font-medium">{refreshToast}</span>
             </div>
           )}
-        </main>
-      </div>
+
+          {/* Mobile Slide-out Menu */}
+          {mobileMenuOpen && (
+            <div className="lg:hidden bg-[#10141e] border-b border-[#1e2638] p-4 space-y-3 z-40">
+              <div className="grid grid-cols-2 gap-2 pb-2 border-b border-slate-800">
+                {canCreateTransactions && (
+                  <button
+                    onClick={() => {
+                      navigateToTab('transactions');
+                      setTriggerCreateTxn(true);
+                      setMobileMenuOpen(false);
+                    }}
+                    className="flex items-center justify-center gap-1.5 px-3 py-2 bg-gradient-to-r from-[#d4af37] to-[#b38f24] text-[#12151b] font-bold text-xs rounded-lg shadow"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>New Transaction</span>
+                  </button>
+                )}
+                <button
+                  onClick={() => {
+                    handleRefresh();
+                    setMobileMenuOpen(false);
+                  }}
+                  disabled={isRefreshing}
+                  className="flex items-center justify-center gap-1.5 px-3 py-2 bg-slate-800 text-slate-200 hover:text-white text-xs font-semibold rounded-lg border border-slate-700"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin text-[#d4af37]' : ''}`} />
+                  <span>Refresh Data</span>
+                </button>
+                <button
+                  onClick={() => {
+                    setIsPWAInstallOpen(true);
+                    setMobileMenuOpen(false);
+                  }}
+                  className="flex items-center justify-center gap-1.5 px-3 py-2 bg-amber-500/10 text-amber-300 hover:text-amber-200 text-xs font-semibold rounded-lg border border-amber-500/30"
+                >
+                  <Download className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Install App</span>
+                </button>
+                <button
+                  onClick={handleLogout}
+                  className="flex items-center justify-center gap-1.5 px-3 py-2 bg-red-950/40 text-red-300 text-xs font-semibold rounded-lg border border-red-800/50"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>Sign Out</span>
+                </button>
+              </div>
+
+              <div className="space-y-1">
+                {visibleNavItems.map(({ id, label, icon: Icon, count }) => {
+                  const isActive = activeTab === id;
+                  return (
+                    <button
+                      key={id}
+                      onClick={() => {
+                        navigateToTab(id);
+                        setMobileMenuOpen(false);
+                      }}
+                      className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-semibold transition ${
+                        isActive
+                          ? 'bg-[#d4af37] text-slate-900'
+                          : 'text-slate-300 hover:bg-slate-800'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3">
+                        <Icon className="w-4 h-4" />
+                        <span>{label}</span>
+                      </div>
+                      {count !== undefined && (
+                        <span className="text-[10px] font-mono tabular-nums">{count}</span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Main Routed View with Explicit RBAC Guard */}
+          <main className="p-4 sm:p-6 lg:p-8 flex-1 max-w-7xl mx-auto w-full">
+            {!isCurrentTabAuthorized ? (
+              <div className="max-w-lg mx-auto my-12 bg-[#141824] border border-red-500/40 rounded-2xl p-6 sm:p-8 text-center space-y-4 shadow-xl">
+                <div className="w-12 h-12 rounded-xl bg-red-950/60 border border-red-500/40 text-red-300 flex items-center justify-center mx-auto">
+                  <Lock className="w-6 h-6" />
+                </div>
+                <div className="space-y-1.5">
+                  <h1 className="font-heading text-xl font-bold text-white">
+                    Unauthorized Access
+                  </h1>
+                  <p className="text-xs text-slate-300 leading-relaxed">
+                    Your assigned role (<strong className="text-[#f5cf58]">{formatUserRole(currentUser.role)}</strong>) does not include permission to view this section. Contact an Administrator if you require elevated access.
+                  </p>
+                </div>
+                <div className="pt-2">
+                  <button
+                    type="button"
+                    onClick={() => navigateToTab('dashboard')}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#d4af37] to-[#b38f24] hover:from-[#e5be42] text-[#12151b] font-bold text-xs shadow transition cursor-pointer"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                    <span>Return to Dashboard</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                {activeTab === 'dashboard' && (
+                  <Dashboard
+                    transactions={transactions}
+                    payments={payments}
+                    receipts={receipts}
+                    customers={customers}
+                    products={products}
+                    settings={settings}
+                    currentUser={currentUser}
+                    canCreateTransaction={canCreateTransactions}
+                    onNewTransaction={() => {
+                      navigateToTab('transactions');
+                      setTriggerCreateTxn(true);
+                    }}
+                    onViewReceipt={(r) => setExportModalReceipt(r)}
+                    onViewTransaction={() => navigateToTab('transactions')}
+                    onViewCustomer={() => navigateToTab('customers')}
+                    onOpenStaffManagement={
+                      canUserAccessTab('staff', currentUser, roles)
+                        ? () => navigateToTab('staff')
+                        : undefined
+                    }
+                  />
+                )}
+
+                {activeTab === 'receipts' && (
+                  <ReceiptsView
+                    receipts={receipts}
+                    payments={payments}
+                    settings={settings}
+                    onRefresh={loadSystemData}
+                    onViewReceipt={(r) => setExportModalReceipt(r)}
+                    onDeliverReceipt={(r) => setDeliveryModalReceipt(r)}
+                    userRole={currentUser.role}
+                    canCreateReceipt={canCreateReceipts}
+                  />
+                )}
+
+                {activeTab === 'transactions' && (
+                  <TransactionsView
+                    transactions={transactions}
+                    customers={customers}
+                    products={products}
+                    payments={payments}
+                    receipts={receipts}
+                    settings={settings}
+                    onRefresh={loadSystemData}
+                    onRecordPayment={(txn) => setRecordPaymentTxn(txn)}
+                    onViewReceipt={(r) => setExportModalReceipt(r)}
+                    initialOpenCreate={triggerCreateTxn}
+                    onResetInitialCreate={() => setTriggerCreateTxn(false)}
+                    currentUser={currentUser}
+                    userRole={currentUser.role}
+                    canIssueReceipt={canCreateReceipts}
+                  />
+                )}
+
+                {activeTab === 'customers' && (
+                  <CustomersView
+                    customers={customers}
+                    transactions={transactions}
+                    receipts={receipts}
+                    onRefresh={loadSystemData}
+                    onViewReceipt={(r) => setExportModalReceipt(r)}
+                    onViewTransaction={() => navigateToTab('transactions')}
+                    userRole={currentUser.role}
+                  />
+                )}
+
+                {activeTab === 'products' && (
+                  <ProductsView
+                    products={products}
+                    settings={settings}
+                    onRefresh={loadSystemData}
+                    userRole={currentUser.role}
+                  />
+                )}
+
+                {activeTab === 'reports' && (
+                  <ReportsView
+                    transactions={transactions}
+                    payments={payments}
+                    receipts={receipts}
+                    customers={customers}
+                    products={products}
+                    settings={settings}
+                  />
+                )}
+
+                {activeTab === 'staff' && (
+                  <StaffAndAuditView
+                    users={users}
+                    auditLogs={auditLogs}
+                    currentUser={currentUser}
+                    onRefresh={loadSystemData}
+                    onSwitchUser={handleSwitchUser}
+                  />
+                )}
+
+                {activeTab === 'settings' && (
+                  <SettingsView
+                    settings={settings}
+                    onRefresh={loadSystemData}
+                    userRole={currentUser.role}
+                  />
+                )}
+
+                {activeTab === 'ai-assistant' && (
+                  <div className="max-w-5xl mx-auto w-full">
+                    <AIAssistantView onBackToDashboard={() => navigateToTab('dashboard')} />
+                  </div>
+                )}
+              </>
+            )}
+          </main>
+        </div>
       </div>
 
       {/* MODAL 1: Export Receipt Modal (PDF, JPEG, PNG, Print) */}
@@ -876,197 +1164,43 @@ export default function App() {
           receipt={deliveryModalReceipt}
           customers={customers}
           onClose={() => setDeliveryModalReceipt(null)}
-          onDelivered={(log) => {
+          onDelivered={() => {
             loadSystemData();
           }}
         />
       )}
 
-      {/* MODAL 3: Record Payment Modal (Deposits, Instalments, Balances) */}
+      {/* MODAL 3: Record Payment Modal */}
       {recordPaymentTxn && (
         <RecordPaymentModal
           transaction={recordPaymentTxn}
+          canIssueReceipt={canCreateReceipts}
           onClose={() => setRecordPaymentTxn(null)}
-          onPaymentSuccess={handlePaymentSuccess}
+          onPaymentRecorded={() => {
+            loadSystemData();
+          }}
+          onReceiptGenerated={(receipt) => {
+            setRecordPaymentTxn(null);
+            loadSystemData();
+            setExportModalReceipt(receipt);
+          }}
         />
       )}
 
-      {/* MODAL 4: Operator Account Sign In & Switch Modal */}
-      {isOperatorModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
-          <div className="relative w-full max-w-md bg-[#121620] border border-[#d4af37]/40 rounded-xl shadow-2xl flex flex-col overflow-hidden">
-            <div className="p-4 border-b border-slate-800 flex items-center justify-between bg-[#161c28]">
-              <div className="flex items-center gap-2">
-                <UserCheck className="w-5 h-5 text-[#d4af37]" />
-                <div>
-                  <h3 className="font-brand font-bold text-sm text-slate-100">
-                    Signed In Operator Account
-                  </h3>
-                  <p className="text-[11px] text-slate-400">
-                    Select registered staff operator for receipts & financial records
-                  </p>
-                </div>
-              </div>
-              {currentUser && (
-                <button
-                  onClick={() => setIsOperatorModalOpen(false)}
-                  className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              )}
-            </div>
-
-            <div className="p-4 space-y-3 max-h-[75vh] overflow-y-auto">
-              {supabaseAuthEnabled ? (
-                <form onSubmit={handleSupabaseLogin} className="space-y-3">
-                  <div className="text-xs text-slate-300">
-                    Sign in with your verified D.A ROYAL XPRESS staff credentials:
-                  </div>
-
-                  {authFormError && (
-                    <div className="p-2.5 rounded-lg bg-red-950/70 border border-red-500/50 text-red-200 text-xs">
-                      {authFormError}
-                    </div>
-                  )}
-                  {authFormSuccess && (
-                    <div className="p-2.5 rounded-lg bg-emerald-950/70 border border-emerald-500/50 text-emerald-200 text-xs">
-                      {authFormSuccess}
-                    </div>
-                  )}
-
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-300 mb-1">Staff Email</label>
-                    <input
-                      type="email"
-                      required
-                      value={loginEmail}
-                      onChange={(e) => setLoginEmail(e.target.value)}
-                      placeholder="admin@daroyalxpress.com"
-                      className="w-full bg-[#181e2b] border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 font-mono focus:outline-none focus:border-[#d4af37]"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-300 mb-1">Password</label>
-                    <input
-                      type="password"
-                      required
-                      value={loginPassword}
-                      onChange={(e) => setLoginPassword(e.target.value)}
-                      placeholder="Enter your password"
-                      className="w-full bg-[#181e2b] border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-[#d4af37]"
-                    />
-                  </div>
-
-                  <div className="flex items-center justify-between pt-1">
-                    <button
-                      type="button"
-                      onClick={handleSupabasePasswordReset}
-                      disabled={isAuthenticating}
-                      className="text-[11px] text-amber-300 hover:text-amber-200 underline"
-                    >
-                      Forgot password?
-                    </button>
-                    <button
-                      type="submit"
-                      disabled={isAuthenticating}
-                      className="px-4 py-2 bg-gradient-to-r from-[#d4af37] to-[#b38f24] hover:from-[#e5be42] text-[#12151b] font-bold text-xs rounded-lg shadow transition disabled:opacity-50"
-                    >
-                      {isAuthenticating ? 'Signing in...' : 'Sign In'}
-                    </button>
-                  </div>
-                </form>
-              ) : (
-                <>
-                  <div className="text-xs text-slate-300">
-                    Choose a registered operator to authenticate. All generated receipts, orders, recorded payments, and audit entries will be recorded under this name:
-                  </div>
-
-                  <div className="space-y-2">
-                    {users
-                      .filter((u) => u.active)
-                      .map((u) => {
-                        const isCurrent = currentUser?.id === u.id;
-                        return (
-                          <button
-                            key={u.id}
-                            onClick={() => handleSwitchUser(u)}
-                            className={`w-full p-3 rounded-xl border text-left flex items-center justify-between gap-3 transition ${
-                              isCurrent
-                                ? 'bg-[#1c2436] border-[#d4af37] shadow-md ring-1 ring-[#d4af37]/40'
-                                : 'bg-[#151a26] border-slate-800 hover:bg-[#1b2130] hover:border-slate-700'
-                            }`}
-                          >
-                            <div className="flex items-center gap-3 min-w-0">
-                              <div
-                                className={`w-9 h-9 rounded-full flex items-center justify-center font-bold text-xs shrink-0 ${
-                                  u.role === 'admin'
-                                    ? 'bg-gradient-to-br from-[#d4af37] to-[#b38f24] text-slate-900'
-                                    : u.role === 'manager'
-                                    ? 'bg-gradient-to-br from-blue-600 to-blue-800 text-white'
-                                    : 'bg-slate-700 text-slate-200'
-                                }`}
-                              >
-                                {u.name.charAt(0)}
-                              </div>
-                              <div className="min-w-0">
-                                <div className="font-bold text-xs text-slate-100 truncate">
-                                  {u.name}
-                                </div>
-                                <div className="text-[11px] text-slate-400 font-mono truncate">
-                                  {u.email}
-                                </div>
-                              </div>
-                            </div>
-
-                            <div className="flex flex-col items-end gap-1 shrink-0">
-                              <span
-                                className={`text-[9px] font-bold px-2 py-0.5 rounded border uppercase tracking-wider ${
-                                  u.role === 'admin'
-                                    ? 'bg-[#d4af37]/20 text-[#f5cf58] border-[#d4af37]/40'
-                                    : u.role === 'manager'
-                                    ? 'bg-blue-950 text-blue-300 border-blue-800'
-                                    : 'bg-slate-800 text-slate-300 border-slate-700'
-                                }`}
-                              >
-                                {formatUserRole(u.role)}
-                              </span>
-                              {isCurrent && (
-                                <span className="text-[10px] font-semibold text-emerald-400 flex items-center gap-1">
-                                  <CheckCircle2 className="w-3 h-3" />
-                                  Active Now
-                                </span>
-                              )}
-                            </div>
-                          </button>
-                        );
-                      })}
-                  </div>
-                </>
-              )}
-
-              <div className="pt-2 text-[11px] text-slate-500 border-t border-slate-800/80">
-                Staff operator identity is permanently recorded in receipt audit metadata.
-              </div>
-            </div>
-
-            {currentUser && (
-              <div className="p-3 border-t border-slate-800 bg-[#141824] flex justify-end">
-                <button
-                  onClick={() => setIsOperatorModalOpen(false)}
-                  className="px-4 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-semibold"
-                >
-                  Close
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
+      {/* MODAL 4: Local Fallback Operator Switch (Only when Supabase Auth is disabled) */}
+      {!supabaseAuthEnabled && (
+        <AuthModal
+          isOpen={isOperatorModalOpen}
+          onClose={() => setIsOperatorModalOpen(false)}
+          currentUser={currentUser}
+          users={users}
+          formatUserRole={formatUserRole}
+          onSwitchUserLocal={handleSwitchUser}
+        />
       )}
 
-      {/* Floating AI Business Assistant Launcher (Bottom-Right) */}
-      {activeTab !== 'ai-assistant' && (
+      {/* Floating AI Business Assistant Launcher */}
+      {activeTab !== 'ai-assistant' && isCurrentTabAuthorized && (
         <>
           {isAIAssistantFloatingOpen && (
             <div
@@ -1096,18 +1230,17 @@ export default function App() {
                 title="D.A ROYAL XPRESS AI Business Assistant"
                 aria-label="Open D.A ROYAL XPRESS AI Business Assistant"
               >
-                <div className="relative">
-                  <div className="w-8 h-8 rounded-full bg-amber-500/20 border border-amber-500/40 flex items-center justify-center text-amber-400 group-hover:scale-105 transition-transform">
-                    <Bot className="w-4 h-4" />
-                  </div>
-                  <span className="w-2.5 h-2.5 bg-emerald-400 border-2 border-slate-900 rounded-full animate-pulse absolute -top-0.5 -right-0.5"></span>
+                <div className="w-8 h-8 rounded-full bg-amber-500/20 border border-amber-500/40 flex items-center justify-center text-amber-400 group-hover:scale-105 transition-transform">
+                  <Bot className="w-4 h-4" />
                 </div>
                 <div className="text-left hidden sm:block">
                   <div className="text-xs font-bold tracking-wide flex items-center gap-1 text-slate-100">
                     <span>AI ASSISTANT</span>
                     <Sparkles className="w-3 h-3 text-amber-400" />
                   </div>
-                  <div className="text-[10px] text-amber-400/80 font-mono">Company Knowledge & Analytics</div>
+                  <div className="text-[10px] text-amber-400/80 font-mono">
+                    Company Knowledge & Analytics
+                  </div>
                 </div>
               </button>
             </div>

@@ -11,6 +11,7 @@ import {
 } from '../types';
 import { api } from '../services/api';
 import { OFFICIAL_COMPANY_INFO } from '../constants/company';
+import { formatGhanaDate, formatGhanaDateTime, getTodayDateInput } from '../utils/date';
 import {
   FileText,
   Search,
@@ -47,6 +48,7 @@ interface TransactionsViewProps {
   onResetInitialCreate?: () => void;
   currentUser?: any;
   userRole?: string;
+  canIssueReceipt?: boolean;
 }
 
 export const TransactionsView: React.FC<TransactionsViewProps> = ({
@@ -63,6 +65,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
   onResetInitialCreate,
   currentUser,
   userRole = 'staff',
+  canIssueReceipt = true,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [currencyFilter, setCurrencyFilter] = useState('all');
@@ -89,7 +92,9 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
   const [saveAsCustomer, setSaveAsCustomer] = useState(false);
   const [linkedCustomerId, setLinkedCustomerId] = useState<string | undefined>(undefined);
   const [showCustomerSuggestions, setShowCustomerSuggestions] = useState(false);
-  const [transactionDate, setTransactionDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [transactionDate, setTransactionDate] = useState(() => getTodayDateInput());
+  const [generatingPaymentId, setGeneratingPaymentId] = useState<string | null>(null);
+  const [drawerError, setDrawerError] = useState<string | null>(null);
   const [txnCurrency, setTxnCurrency] = useState('GHS');
   const [orderStatus, setOrderStatus] = useState<OrderStatus>('In Progress');
   const [txnNotes, setTxnNotes] = useState('');
@@ -297,7 +302,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
     setSaveAsCustomer(false);
     setLinkedCustomerId(undefined);
     setShowCustomerSuggestions(false);
-    setTransactionDate(new Date().toISOString().slice(0, 10));
+    setTransactionDate(getTodayDateInput());
     setTxnCurrency(settings.defaultCurrency || 'GHS');
     setOrderStatus('In Progress');
     setTxnNotes('');
@@ -308,11 +313,10 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
     setFormError(null);
   };
 
-  // Automatically trigger modal when "Issue Receipt" is clicked in top header
+  // Trigger Create Transaction modal when header shortcut is clicked (keeps initial payment unchecked by default)
   useEffect(() => {
     if (initialOpenCreate) {
       resetCreateForm();
-      setRecordInitialPayment(true);
       setIsCreateModalOpen(true);
       if (onResetInitialCreate) {
         onResetInitialCreate();
@@ -343,7 +347,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
         customerEmail: customerEmail.trim(),
         customerAddress: customerAddress.trim(),
         saveAsCustomer,
-        transactionDate: transactionDate || new Date().toISOString().slice(0, 10),
+        transactionDate: transactionDate || getTodayDateInput(),
         currency: txnCurrency,
         items: lineItems,
         discountAmount: numDiscount,
@@ -354,17 +358,23 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
 
       const createdTxn = res.transaction;
 
-      // 2. If initial payment requested, record it immediately
+      // 2. If initial payment requested, record payment ONLY (decoupled from receipt auto-issuance)
       if (recordInitialPayment && Number(initialPayAmount) > 0) {
-        const payRes = await api.recordPayment({
+        await api.recordPayment({
           transactionId: createdTxn.id,
           amount: Number(initialPayAmount),
           paymentMethod: initialPayMethod,
           paymentType: Number(initialPayAmount) >= grandTotal ? 'Full Payment' : 'Deposit',
+          paymentDate: transactionDate || getTodayDateInput(),
           referenceNote: initialPayNote,
         });
-        onViewReceipt(payRes.receipt);
+        setActionMessage(
+          `Transaction ${createdTxn.reference} created and initial payment recorded. Generate an official receipt anytime from Transaction Details or Receipts History.`
+        );
+      } else {
+        setActionMessage(`Transaction ${createdTxn.reference} created successfully.`);
       }
+      setTimeout(() => setActionMessage(null), 5000);
 
       onRefresh();
       setIsCreateModalOpen(false);
@@ -424,8 +434,31 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
     }
   };
 
-  const txnPayments = activeTxn ? payments.filter((p) => p.transactionId === activeTxn.id) : [];
-  const txnReceipts = activeTxn ? receipts.filter((r) => r.transactionId === activeTxn.id) : [];
+  const liveActiveTxn = activeTxn
+    ? transactions.find((t) => t.id === activeTxn.id) || activeTxn
+    : null;
+  const txnPayments = liveActiveTxn
+    ? payments.filter((p) => p.transactionId === liveActiveTxn.id)
+    : [];
+  const txnReceipts = liveActiveTxn
+    ? receipts.filter((r) => r.transactionId === liveActiveTxn.id)
+    : [];
+
+  const handleGenerateReceiptFromPayment = async (paymentId: string) => {
+    if (generatingPaymentId) return;
+    try {
+      setGeneratingPaymentId(paymentId);
+      setDrawerError(null);
+      const res = await api.generateReceipt({ paymentId });
+      onRefresh();
+      setActiveTxn(null);
+      onViewReceipt(res.receipt);
+    } catch (err: any) {
+      setDrawerError(err.message || 'Failed to generate official receipt.');
+    } finally {
+      setGeneratingPaymentId(null);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -581,9 +614,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
               ) : (
                 filteredTransactions.map((t) => {
                   const sym = OFFICIAL_COMPANY_INFO.currencySymbols[t.currency] || t.currency;
-                  const displayDate = t.transactionDate
-                    ? new Date(t.transactionDate + 'T00:00:00').toLocaleDateString()
-                    : new Date(t.createdAt).toLocaleDateString();
+                  const displayDate = formatGhanaDate(t.transactionDate || t.createdAt);
                   return (
                     <tr key={t.id} className="hover:bg-slate-800/40 transition">
                       <td className="py-3.5 px-4">
@@ -681,30 +712,30 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
       </div>
 
       {/* Transaction Details Drawer */}
-      {activeTxn && (
+      {liveActiveTxn && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-black/80 backdrop-blur-sm overflow-y-auto">
           <div className="relative w-full max-w-3xl bg-[#121620] border border-[#d4af37]/30 rounded-xl shadow-2xl flex flex-col my-auto max-h-[92vh]">
             <div className="p-4 sm:p-5 border-b border-slate-800 flex items-center justify-between bg-[#161c28] rounded-t-xl shrink-0">
               <div>
                 <div className="flex items-center gap-2">
                   <span className="font-mono text-base font-bold text-[#f5cf58]">
-                    {activeTxn.reference}
+                    {liveActiveTxn.reference}
                   </span>
                   <span className="text-[10px] px-2 py-0.5 rounded bg-slate-800 text-slate-200">
-                    {activeTxn.currency}
+                    {liveActiveTxn.currency}
                   </span>
                 </div>
                 <p className="text-xs text-slate-400">
-                  Customer: <span className="text-slate-200 font-semibold">{activeTxn.customerName}</span> ·
-                  Phone: {activeTxn.customerPhone || 'N/A'} ·
-                  Date: <span className="text-slate-200 font-semibold">{activeTxn.transactionDate ? new Date(activeTxn.transactionDate + 'T00:00:00').toLocaleDateString() : new Date(activeTxn.createdAt).toLocaleDateString()}</span>
+                  Customer: <span className="text-slate-200 font-semibold">{liveActiveTxn.customerName}</span> ·
+                  Phone: {liveActiveTxn.customerPhone || 'N/A'} ·
+                  Date: <span className="text-slate-200 font-semibold">{formatGhanaDate(liveActiveTxn.transactionDate || liveActiveTxn.createdAt)}</span>
                 </p>
               </div>
 
               <div className="flex items-center gap-2">
                 {userRole === 'admin' && (
                   <button
-                    onClick={() => setTxnToDelete(activeTxn)}
+                    onClick={() => setTxnToDelete(liveActiveTxn)}
                     className="flex items-center gap-1 px-2.5 py-1.5 text-xs text-red-300 hover:text-white bg-red-950/60 hover:bg-red-900 border border-red-800/60 rounded-lg transition"
                     title="Delete Order (Admin)"
                   >
@@ -713,7 +744,10 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                   </button>
                 )}
                 <button
-                  onClick={() => setActiveTxn(null)}
+                  onClick={() => {
+                    setDrawerError(null);
+                    setActiveTxn(null);
+                  }}
                   className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800"
                 >
                   <X className="w-5 h-5" />
@@ -722,6 +756,12 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
             </div>
 
             <div className="p-5 overflow-y-auto space-y-5 text-xs flex-1">
+              {drawerError && (
+                <div className="p-3 bg-red-950/70 border border-red-500/50 rounded-lg text-red-200 flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+                  <span>{drawerError}</span>
+                </div>
+              )}
               {/* Status and Order Controls */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-[#161c28] p-4 rounded-xl border border-slate-800">
                 <div>
@@ -729,8 +769,8 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                     Update Service Order Status
                   </span>
                   <select
-                    value={activeTxn.orderStatus}
-                    onChange={(e) => handleUpdateOrderStatus(activeTxn.id, e.target.value as OrderStatus)}
+                    value={liveActiveTxn.orderStatus}
+                    onChange={(e) => handleUpdateOrderStatus(liveActiveTxn.id, e.target.value as OrderStatus)}
                     className="w-full bg-[#181e2b] border border-slate-700 rounded-lg px-3 py-1.5 text-slate-100 font-semibold focus:outline-none focus:border-[#d4af37]"
                   >
                     <option value="New">New Order</option>
@@ -748,10 +788,10 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                     Financial Balance Status
                   </span>
                   <div className="font-mono text-lg font-bold text-amber-300 mt-0.5">
-                    Due: {activeTxn.currency} {activeTxn.outstandingBalance.toFixed(2)}
+                    Due: {liveActiveTxn.currency} {liveActiveTxn.outstandingBalance.toFixed(2)}
                   </div>
                   <div className="text-[11px] text-emerald-400">
-                    Paid to date: {activeTxn.currency} {activeTxn.amountPaid.toFixed(2)} / {activeTxn.grandTotal.toFixed(2)}
+                    Paid to date: {liveActiveTxn.currency} {liveActiveTxn.amountPaid.toFixed(2)} / {liveActiveTxn.grandTotal.toFixed(2)}
                   </div>
                 </div>
               </div>
@@ -770,7 +810,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800">
-                      {activeTxn.items.map((item, idx) => (
+                      {liveActiveTxn.items.map((item, idx) => (
                         <tr key={idx}>
                           <td className="py-2.5 px-3">
                             <div className="font-semibold text-slate-100">{item.name}</div>
@@ -794,17 +834,17 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                 </div>
               </div>
 
-              {/* Linked Payment Receipts History */}
+              {/* Linked Payments & Explicit Receipt Issuance Ledger */}
               <div>
                 <div className="flex items-center justify-between mb-2">
                   <h3 className="font-bold text-slate-200 flex items-center gap-1.5">
                     <CreditCard className="w-4 h-4 text-[#d4af37]" />
-                    <span>Payment Receipts Ledger ({txnReceipts.length})</span>
+                    <span>Payments & Receipt Ledger ({txnPayments.length})</span>
                   </h3>
-                  {activeTxn.outstandingBalance > 0 && (
+                  {liveActiveTxn.outstandingBalance > 0 && (
                     <button
                       onClick={() => {
-                        const target = activeTxn;
+                        const target = liveActiveTxn;
                         setActiveTxn(null);
                         onRecordPayment(target);
                       }}
@@ -815,67 +855,94 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                   )}
                 </div>
 
-                {txnReceipts.length === 0 ? (
+                {txnPayments.length === 0 ? (
                   <p className="text-slate-500 italic py-2">No payments recorded yet.</p>
                 ) : (
                   <div className="border border-slate-800 rounded-lg overflow-hidden divide-y divide-slate-800">
-                    {txnReceipts.map((r) => (
-                      <div
-                        key={r.id}
-                        className="p-3 flex items-center justify-between hover:bg-slate-800/40 transition"
-                      >
-                        <div>
-                          <div className="flex items-center gap-2">
-                            <span className="font-mono font-bold text-[#f5cf58]">{r.receiptNumber}</span>
-                            <span className="text-[10px] text-emerald-400 bg-emerald-950/60 px-2 py-0.5 rounded border border-emerald-800/50">
-                              {r.snapshot.payment.paymentType}
-                            </span>
-                          </div>
-                          <div className="text-[11px] text-slate-400 mt-0.5">
-                            {new Date(r.issueDate || r.createdAt || Date.now()).toLocaleDateString()} · Method: {r.snapshot?.payment?.paymentMethod || (r as any).paymentMethod || 'Settlement'} · Staff: {r.staffName || 'Staff'}
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-3">
-                          <div className="text-right">
-                            <div className="font-mono font-bold text-emerald-400">
-                              {r.snapshot?.transaction?.currency || r.currency || 'GHS'}{' '}
-                              {Number(
-                                r.snapshot?.payment?.amountPaidThisReceipt ??
-                                  (r.snapshot?.payment as any)?.amount ??
-                                  r.amount ??
-                                  0
-                              ).toFixed(2)}
+                    {txnPayments.map((p) => {
+                      const linkedReceipt = txnReceipts.find(
+                        (r) => r.id === p.receiptId || r.paymentId === p.id
+                      );
+                      return (
+                        <div
+                          key={p.id}
+                          className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-slate-800/40 transition"
+                        >
+                          <div>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              {linkedReceipt ? (
+                                <span className="font-mono font-bold text-[#f5cf58]">
+                                  {linkedReceipt.receiptNumber}
+                                </span>
+                              ) : (
+                                <span className="text-[10px] font-semibold text-amber-300 bg-amber-950/60 px-2 py-0.5 rounded border border-amber-800/50">
+                                  Payment Recorded · Receipt Pending
+                                </span>
+                              )}
+                              <span className="text-[10px] text-emerald-400 bg-emerald-950/60 px-2 py-0.5 rounded border border-emerald-800/50">
+                                {p.paymentType}
+                              </span>
                             </div>
-                            {Number(
-                              r.snapshot?.payment?.remainingBalance ??
-                                (r.snapshot?.payment as any)?.balanceRemaining ??
-                                r.balanceRemaining ??
-                                0
-                            ) > 0 && (
-                              <div className="text-[10.5px] text-amber-400 font-mono">
-                                Bal left:{' '}
-                                {Number(
-                                  r.snapshot?.payment?.remainingBalance ??
-                                    (r.snapshot?.payment as any)?.balanceRemaining ??
-                                    r.balanceRemaining ??
-                                    0
-                                ).toFixed(2)}
+                            <div className="text-[11px] text-slate-400 mt-0.5">
+                              {formatGhanaDateTime(p.createdAt)} · Method: {p.paymentMethod || 'Settlement'} · Staff: {p.staffName || 'Staff'}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-3">
+                            <div className="text-right">
+                              <div className="font-mono font-bold text-emerald-400">
+                                {p.currency || liveActiveTxn.currency || 'GHS'}{' '}
+                                {Number(p.amount || 0).toFixed(2)}
                               </div>
+                              {linkedReceipt &&
+                                Number(
+                                  linkedReceipt.snapshot?.payment?.remainingBalance ??
+                                    linkedReceipt.balanceRemaining ??
+                                    0
+                                ) > 0 && (
+                                  <div className="text-[10.5px] text-amber-400 font-mono">
+                                    Bal left:{' '}
+                                    {Number(
+                                      linkedReceipt.snapshot?.payment?.remainingBalance ??
+                                        linkedReceipt.balanceRemaining ??
+                                        0
+                                    ).toFixed(2)}
+                                  </div>
+                                )}
+                            </div>
+
+                            {linkedReceipt ? (
+                              <button
+                                onClick={() => {
+                                  setActiveTxn(null);
+                                  onViewReceipt(linkedReceipt);
+                                }}
+                                className="text-xs bg-[#d4af37]/20 hover:bg-[#d4af37]/30 border border-[#d4af37]/40 px-2.5 py-1 rounded text-amber-200 whitespace-nowrap"
+                              >
+                                View Receipt
+                              </button>
+                            ) : (
+                              canIssueReceipt &&
+                              p.paymentType !== 'Refund' && (
+                                <button
+                                  type="button"
+                                  disabled={generatingPaymentId === p.id || !isOnline}
+                                  onClick={() => handleGenerateReceiptFromPayment(p.id)}
+                                  className="flex items-center gap-1.5 text-xs bg-gradient-to-r from-[#d4af37] to-[#b38f24] hover:from-[#e5be42] text-[#12151b] font-bold px-3 py-1 rounded shadow transition disabled:opacity-50 whitespace-nowrap"
+                                >
+                                  {generatingPaymentId === p.id ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <FileText className="w-3.5 h-3.5" />
+                                  )}
+                                  <span>Generate Receipt</span>
+                                </button>
+                              )
                             )}
                           </div>
-                          <button
-                            onClick={() => {
-                              setActiveTxn(null);
-                              onViewReceipt(r);
-                            }}
-                            className="text-xs bg-[#d4af37]/20 hover:bg-[#d4af37]/30 border border-[#d4af37]/40 px-2.5 py-1 rounded text-amber-200"
-                          >
-                            View Receipt
-                          </button>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -1509,7 +1576,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                     className="rounded border-slate-700 bg-slate-900 text-[#d4af37]"
                   />
                   <label htmlFor="recordPayNow" className="font-bold text-slate-200">
-                    Record Initial Deposit or Full Payment Now (Generates Receipt Immediately)
+                    Record Initial Deposit or Full Payment Now (Updates balance without auto-issuing receipt)
                   </label>
                 </div>
 

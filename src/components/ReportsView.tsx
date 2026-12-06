@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { Transaction, Payment, Receipt, Customer, CompanySettings, ProductItem } from '../types';
 import { OFFICIAL_COMPANY_INFO } from '../constants/company';
+import { getTodayDateInput, parseSafeDate } from '../utils/date';
 import {
   TrendingUp,
   Download,
@@ -69,60 +70,62 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     let txns = [...transactions];
     let pays = [...payments];
 
+    const getTime = (value: unknown) => parseSafeDate(value)?.getTime() ?? 0;
+
     if (timeRange === 'today') {
-      txns = txns.filter((t) => new Date(t.createdAt).getTime() >= todayStart);
-      pays = pays.filter((p) => new Date(p.createdAt).getTime() >= todayStart);
+      txns = txns.filter((t) => getTime(t.createdAt) >= todayStart);
+      pays = pays.filter((p) => getTime(p.createdAt) >= todayStart);
     } else if (timeRange === 'week') {
       const weekStart = todayStart - 7 * 86400000;
-      txns = txns.filter((t) => new Date(t.createdAt).getTime() >= weekStart);
-      pays = pays.filter((p) => new Date(p.createdAt).getTime() >= weekStart);
+      txns = txns.filter((t) => getTime(t.createdAt) >= weekStart);
+      pays = pays.filter((p) => getTime(p.createdAt) >= weekStart);
     } else if (timeRange === 'month') {
       const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
-      txns = txns.filter((t) => new Date(t.createdAt).getTime() >= monthStart);
-      pays = pays.filter((p) => new Date(p.createdAt).getTime() >= monthStart);
+      txns = txns.filter((t) => getTime(t.createdAt) >= monthStart);
+      pays = pays.filter((p) => getTime(p.createdAt) >= monthStart);
     } else if (timeRange === 'quarter') {
       const quarterStart = new Date(
         now.getFullYear(),
         Math.floor(now.getMonth() / 3) * 3,
         1
       ).getTime();
-      txns = txns.filter((t) => new Date(t.createdAt).getTime() >= quarterStart);
-      pays = pays.filter((p) => new Date(p.createdAt).getTime() >= quarterStart);
+      txns = txns.filter((t) => getTime(t.createdAt) >= quarterStart);
+      pays = pays.filter((p) => getTime(p.createdAt) >= quarterStart);
     } else if (timeRange === 'year') {
       const yearStart = new Date(now.getFullYear(), 0, 1).getTime();
-      txns = txns.filter((t) => new Date(t.createdAt).getTime() >= yearStart);
-      pays = pays.filter((p) => new Date(p.createdAt).getTime() >= yearStart);
+      txns = txns.filter((t) => getTime(t.createdAt) >= yearStart);
+      pays = pays.filter((p) => getTime(p.createdAt) >= yearStart);
     } else if (timeRange === 'previous') {
       if (previousBase === 'today') {
         const yestStart = todayStart - 86400000;
         txns = txns.filter((t) => {
-          const time = new Date(t.createdAt).getTime();
+          const time = getTime(t.createdAt);
           return time >= yestStart && time < todayStart;
         });
         pays = pays.filter((p) => {
-          const time = new Date(p.createdAt).getTime();
+          const time = getTime(p.createdAt);
           return time >= yestStart && time < todayStart;
         });
       } else if (previousBase === 'week') {
         const weekStart = todayStart - 7 * 86400000;
         const prevWeekStart = weekStart - 7 * 86400000;
         txns = txns.filter((t) => {
-          const time = new Date(t.createdAt).getTime();
+          const time = getTime(t.createdAt);
           return time >= prevWeekStart && time < weekStart;
         });
         pays = pays.filter((p) => {
-          const time = new Date(p.createdAt).getTime();
+          const time = getTime(p.createdAt);
           return time >= prevWeekStart && time < weekStart;
         });
       } else if (previousBase === 'month') {
         const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
         const prevMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1).getTime();
         txns = txns.filter((t) => {
-          const time = new Date(t.createdAt).getTime();
+          const time = getTime(t.createdAt);
           return time >= prevMonthStart && time < monthStart;
         });
         pays = pays.filter((p) => {
-          const time = new Date(p.createdAt).getTime();
+          const time = getTime(p.createdAt);
           return time >= prevMonthStart && time < monthStart;
         });
       } else if (previousBase === 'quarter') {
@@ -137,22 +140,22 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           1
         ).getTime();
         txns = txns.filter((t) => {
-          const time = new Date(t.createdAt).getTime();
+          const time = getTime(t.createdAt);
           return time >= prevQuarterStart && time < quarterStart;
         });
         pays = pays.filter((p) => {
-          const time = new Date(p.createdAt).getTime();
+          const time = getTime(p.createdAt);
           return time >= prevQuarterStart && time < quarterStart;
         });
       } else if (previousBase === 'year') {
         const yearStart = new Date(now.getFullYear(), 0, 1).getTime();
         const prevYearStart = new Date(now.getFullYear() - 1, 0, 1).getTime();
         txns = txns.filter((t) => {
-          const time = new Date(t.createdAt).getTime();
+          const time = getTime(t.createdAt);
           return time >= prevYearStart && time < yearStart;
         });
         pays = pays.filter((p) => {
-          const time = new Date(p.createdAt).getTime();
+          const time = getTime(p.createdAt);
           return time >= prevYearStart && time < yearStart;
         });
       }
@@ -199,7 +202,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         refunds,
         netCashReceived,
         transactionsCount: curTxns.length,
-        receiptsCount: curPays.length,
+        receiptsCount: curPays.filter((p) => Boolean(p.receiptId)).length,
       };
     }
 
@@ -300,7 +303,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     link.setAttribute('href', encodedUri);
     link.setAttribute(
       'download',
-      `DARX_Financial_Report_${selectedCurrency}_${timeRange}_${new Date().toISOString().slice(0, 10)}.csv`
+      `DARX_Financial_Report_${selectedCurrency}_${timeRange}_${getTodayDateInput()}.csv`
     );
     document.body.appendChild(link);
     link.click();

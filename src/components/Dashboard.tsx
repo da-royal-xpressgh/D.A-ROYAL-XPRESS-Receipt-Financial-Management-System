@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from 'react';
-import { Transaction, Payment, Receipt, Customer, CompanySettings, ProductItem } from '../types';
+import { Transaction, Payment, Receipt, Customer, CompanySettings, ProductItem, User } from '../types';
 import { OFFICIAL_COMPANY_INFO } from '../constants/company';
+import { formatGhanaDate, parseSafeDate } from '../utils/date';
 import {
   TrendingUp,
   CreditCard,
@@ -27,10 +28,13 @@ interface DashboardProps {
   customers: Customer[];
   products: ProductItem[];
   settings: CompanySettings;
+  currentUser?: User;
+  canCreateTransaction?: boolean;
   onNewTransaction: () => void;
   onViewReceipt: (receipt: Receipt) => void;
   onViewTransaction: (txn: Transaction) => void;
   onViewCustomer: (customer: Customer) => void;
+  onOpenStaffManagement?: () => void;
 }
 
 export const Dashboard: React.FC<DashboardProps> = ({
@@ -40,10 +44,13 @@ export const Dashboard: React.FC<DashboardProps> = ({
   customers,
   products,
   settings,
+  currentUser,
+  canCreateTransaction = true,
   onNewTransaction,
   onViewReceipt,
   onViewTransaction,
   onViewCustomer,
+  onOpenStaffManagement,
 }) => {
   // Filters
   const [dateFilter, setDateFilter] = useState<
@@ -60,50 +67,48 @@ export const Dashboard: React.FC<DashboardProps> = ({
     let txns = [...transactions];
     let pays = [...payments];
 
+    const getTime = (value: unknown) => parseSafeDate(value)?.getTime() ?? 0;
+
     if (dateFilter === 'today') {
-      txns = txns.filter((t) => new Date(t.createdAt).getTime() >= todayStart);
-      pays = pays.filter((p) => new Date(p.createdAt).getTime() >= todayStart);
+      txns = txns.filter((t) => getTime(t.createdAt) >= todayStart);
+      pays = pays.filter((p) => getTime(p.createdAt) >= todayStart);
     } else if (dateFilter === 'yesterday') {
       const yesterdayStart = todayStart - 86400000;
-      txns = txns.filter(
-        (t) =>
-          new Date(t.createdAt).getTime() >= yesterdayStart &&
-          new Date(t.createdAt).getTime() < todayStart
-      );
-      pays = pays.filter(
-        (p) =>
-          new Date(p.createdAt).getTime() >= yesterdayStart &&
-          new Date(p.createdAt).getTime() < todayStart
-      );
+      txns = txns.filter((t) => {
+        const ms = getTime(t.createdAt);
+        return ms >= yesterdayStart && ms < todayStart;
+      });
+      pays = pays.filter((p) => {
+        const ms = getTime(p.createdAt);
+        return ms >= yesterdayStart && ms < todayStart;
+      });
     } else if (dateFilter === 'week') {
       const weekStart = todayStart - 7 * 86400000;
-      txns = txns.filter((t) => new Date(t.createdAt).getTime() >= weekStart);
-      pays = pays.filter((p) => new Date(p.createdAt).getTime() >= weekStart);
+      txns = txns.filter((t) => getTime(t.createdAt) >= weekStart);
+      pays = pays.filter((p) => getTime(p.createdAt) >= weekStart);
     } else if (dateFilter === 'month') {
       const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
-      txns = txns.filter((t) => new Date(t.createdAt).getTime() >= monthStart);
-      pays = pays.filter((p) => new Date(p.createdAt).getTime() >= monthStart);
+      txns = txns.filter((t) => getTime(t.createdAt) >= monthStart);
+      pays = pays.filter((p) => getTime(p.createdAt) >= monthStart);
     } else if (dateFilter === 'last_month') {
       const lastMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1).getTime();
       const thisMonthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
-      txns = txns.filter(
-        (t) =>
-          new Date(t.createdAt).getTime() >= lastMonthStart &&
-          new Date(t.createdAt).getTime() < thisMonthStart
-      );
-      pays = pays.filter(
-        (p) =>
-          new Date(p.createdAt).getTime() >= lastMonthStart &&
-          new Date(p.createdAt).getTime() < thisMonthStart
-      );
+      txns = txns.filter((t) => {
+        const ms = getTime(t.createdAt);
+        return ms >= lastMonthStart && ms < thisMonthStart;
+      });
+      pays = pays.filter((p) => {
+        const ms = getTime(p.createdAt);
+        return ms >= lastMonthStart && ms < thisMonthStart;
+      });
     } else if (dateFilter === 'quarter') {
       const quarterStart = new Date(now.getFullYear(), Math.floor(now.getMonth() / 3) * 3, 1).getTime();
-      txns = txns.filter((t) => new Date(t.createdAt).getTime() >= quarterStart);
-      pays = pays.filter((p) => new Date(p.createdAt).getTime() >= quarterStart);
+      txns = txns.filter((t) => getTime(t.createdAt) >= quarterStart);
+      pays = pays.filter((p) => getTime(p.createdAt) >= quarterStart);
     } else if (dateFilter === 'year') {
       const yearStart = new Date(now.getFullYear(), 0, 1).getTime();
-      txns = txns.filter((t) => new Date(t.createdAt).getTime() >= yearStart);
-      pays = pays.filter((p) => new Date(p.createdAt).getTime() >= yearStart);
+      txns = txns.filter((t) => getTime(t.createdAt) >= yearStart);
+      pays = pays.filter((p) => getTime(p.createdAt) >= yearStart);
     }
 
     if (selectedCategory !== 'all') {
@@ -144,7 +149,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
       partialCount,
       unpaidCount,
       transactionsCount: curTxns.length,
-      receiptsCount: curPays.length,
+      receiptsCount: curPays.filter((p) => Boolean(p.receiptId)).length,
     };
   }, [filteredData, selectedCurrency]);
 
@@ -174,15 +179,21 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
         <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="space-y-1">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <span className="font-brand font-bold text-xs tracking-widest text-[#f5cf58] uppercase">
                 D.A ROYAL XPRESS
               </span>
               <span className="text-slate-500 text-xs">·</span>
-              <span className="text-xs text-slate-300 font-medium">Enterprise Financial Engine</span>
+              <span className="text-xs text-slate-300 font-medium">
+                {currentUser?.role === 'admin'
+                  ? 'Executive Financial Overview'
+                  : 'Operational Financial Workspace'}
+              </span>
             </div>
             <h1 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight font-heading">
-              Financial & Receipt Dashboard
+              {currentUser
+                ? `Welcome back, ${currentUser.name.split(' ')[0]}`
+                : 'Financial & Receipt Dashboard'}
             </h1>
             <p className="text-xs sm:text-sm text-slate-400 max-w-xl">
               {settings.brandStatement ||
@@ -190,14 +201,25 @@ export const Dashboard: React.FC<DashboardProps> = ({
             </p>
           </div>
 
-          <div className="flex items-center gap-3">
-            <button
-              onClick={onNewTransaction}
-              className="flex items-center gap-2 px-5 py-2.5 bg-gradient-to-r from-[#d4af37] to-[#b38f24] hover:from-[#e5be42] hover:to-[#c49e2e] text-[#12151b] font-bold text-xs sm:text-sm rounded-xl shadow-lg shadow-[#d4af37]/10 transition"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Create Receipt / Transaction</span>
-            </button>
+          <div className="flex flex-wrap items-center gap-2.5">
+            {onOpenStaffManagement && (
+              <button
+                onClick={onOpenStaffManagement}
+                className="flex items-center gap-2 px-4 py-2.5 bg-[#181e2b] hover:bg-[#21293b] border border-slate-700 text-slate-200 font-semibold text-xs sm:text-sm rounded-xl transition cursor-pointer whitespace-nowrap"
+              >
+                <Users className="w-4 h-4 text-[#f5cf58]" />
+                <span>Staff & Access</span>
+              </button>
+            )}
+            {canCreateTransaction && (
+              <button
+                onClick={onNewTransaction}
+                className="flex items-center gap-2 px-5 py-2.5 bg-gradient-to-r from-[#d4af37] to-[#b38f24] hover:from-[#e5be42] hover:to-[#c49e2e] text-[#12151b] font-bold text-xs sm:text-sm rounded-xl shadow-lg shadow-[#d4af37]/10 transition cursor-pointer whitespace-nowrap"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Create Transaction / Order</span>
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -483,7 +505,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                         {customerName}
                       </div>
                       <div className="text-[11px] text-slate-500">
-                        {new Date(dateStr).toLocaleDateString()} · Staff: {r.staffName || 'Staff'} · {payMethod}
+                        {formatGhanaDate(dateStr)} · Staff: {r.staffName || 'Staff'} · {payMethod}
                       </div>
                     </div>
 

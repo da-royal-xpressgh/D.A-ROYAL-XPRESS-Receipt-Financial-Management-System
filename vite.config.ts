@@ -118,16 +118,73 @@ const pwaManifest: Partial<ManifestOptions> = {
           ],
 };
 
+const DEV_SW_CLEANUP_SCRIPT = `
+self.addEventListener('install', () => {
+  self.skipWaiting();
+});
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    try {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((key) => caches.delete(key)));
+    } catch {}
+    try {
+      await self.registration.unregister();
+    } catch {}
+    try {
+      const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      for (const client of clients) {
+        client.navigate(client.url);
+      }
+    } catch {}
+  })());
+});
+`.trim();
+
+const NOOP_DEV_SW_ENTRY = 'export default function registerDevSW() {}\n';
+
 function devManifestPlugin(): Plugin {
+  const virtualId = '/@vite-plugin-pwa/pwa-entry-point-loaded';
+  const resolvedVirtualId = `\0${virtualId}`;
+
   return {
     name: 'darx-dev-manifest',
     apply: 'serve',
+    enforce: 'pre',
+    resolveId(id) {
+      if (id === virtualId) {
+        return resolvedVirtualId;
+      }
+      return undefined;
+    },
+    load(id) {
+      if (id === resolvedVirtualId || id === virtualId) {
+        return NOOP_DEV_SW_ENTRY;
+      }
+      return undefined;
+    },
     configureServer(server) {
       server.middlewares.use((req, res, next) => {
-        if (req.url === '/manifest.json') {
+        const pathname = (req.url || '').split('?')[0];
+        if (pathname === '/manifest.json') {
           res.statusCode = 200;
           res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
           res.end(JSON.stringify(pwaManifest));
+          return;
+        }
+        if (pathname === virtualId) {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          res.end(NOOP_DEV_SW_ENTRY);
+          return;
+        }
+        if (pathname === '/dev-sw.js' || pathname === '/sw.js') {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          res.setHeader('Service-Worker-Allowed', '/');
+          res.end(DEV_SW_CLEANUP_SCRIPT);
           return;
         }
         next();

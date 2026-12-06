@@ -1,6 +1,7 @@
 import React from 'react';
 import { Receipt } from '../types';
 import { OFFICIAL_COMPANY_INFO } from '../constants/company';
+import { formatGhanaDate, formatGhanaDateTime } from '../utils/date';
 import { ShieldCheck, Globe, Mail, Phone, MapPin, Calendar } from 'lucide-react';
 
 interface ReceiptDocumentProps {
@@ -24,13 +25,7 @@ export const ReceiptDocument: React.FC<ReceiptDocumentProps> = ({
     OFFICIAL_COMPANY_INFO.currencySymbols[transaction.currency] || transaction.currency;
 
   // Separate user-selected transaction calendar date from creation timestamp
-  const rawDateStr = transaction.transactionDate || issueDate || createdAt || new Date().toISOString();
-  const parseableDate = rawDateStr.includes('T') ? rawDateStr : `${rawDateStr}T12:00:00`;
-  const formattedDate = new Date(parseableDate).toLocaleDateString('en-GB', {
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-  });
+  const formattedDate = formatGhanaDate(transaction.transactionDate || issueDate || createdAt);
 
   const isVoided = status === 'Voided';
 
@@ -374,7 +369,7 @@ export const ReceiptDocument: React.FC<ReceiptDocumentProps> = ({
               </span>
               <p className="text-xs">Reason: {voidReason}</p>
               <p className="text-[10px] mt-1" style={{ color: '#ef4444' }}>
-                Voided on {new Date(voidedAt || '').toLocaleString()} by {voidedBy}
+                Voided on {formatGhanaDateTime(voidedAt)} by {voidedBy}
               </p>
             </div>
           )}

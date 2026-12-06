@@ -1,5 +1,6 @@
 import {
   User,
+  StaffAccessRequest,
   CompanySettings,
   Customer,
   ProductItem,
@@ -9,17 +10,30 @@ import {
   DeliveryLog,
   AuditLog,
 } from '../types';
-import { getSupabaseAccessToken } from '../lib/supabase';
+import { getSupabaseAccessToken, getRememberMePreference, setRememberMePreference } from '../lib/supabase';
 
 let activeUser: User | null = null;
 
-export const setActiveUserSession = (user: User | null) => {
+export const setActiveUserSession = (user: User | null, rememberMe?: boolean) => {
   activeUser = user;
   if (typeof window !== 'undefined') {
+    const shouldRemember =
+      typeof rememberMe === 'boolean' ? rememberMe : getRememberMePreference();
+    if (typeof rememberMe === 'boolean') {
+      setRememberMePreference(rememberMe);
+    }
     if (user) {
-      localStorage.setItem('darx_active_user', JSON.stringify(user));
+      const serialized = JSON.stringify(user);
+      if (shouldRemember) {
+        localStorage.setItem('darx_active_user', serialized);
+        sessionStorage.removeItem('darx_active_user');
+      } else {
+        sessionStorage.setItem('darx_active_user', serialized);
+        localStorage.removeItem('darx_active_user');
+      }
     } else {
       localStorage.removeItem('darx_active_user');
+      sessionStorage.removeItem('darx_active_user');
     }
   }
 };
@@ -28,13 +42,17 @@ export const clearUserSession = () => {
   activeUser = null;
   if (typeof window !== 'undefined') {
     localStorage.removeItem('darx_active_user');
+    sessionStorage.removeItem('darx_active_user');
+    localStorage.removeItem('darx_readonly_snapshot');
   }
 };
 
 export const getActiveUserSession = (): User | null => {
   if (activeUser) return activeUser;
   if (typeof window !== 'undefined') {
-    const saved = localStorage.getItem('darx_active_user');
+    const saved =
+      sessionStorage.getItem('darx_active_user') ||
+      localStorage.getItem('darx_active_user');
     if (saved) {
       try {
         activeUser = JSON.parse(saved);
@@ -46,6 +64,16 @@ export const getActiveUserSession = (): User | null => {
   }
   return null;
 };
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
 
 async function apiRequest<T>(url: string, options: RequestInit = {}): Promise<T> {
   const method = (options.method || 'GET').toUpperCase();
@@ -81,7 +109,11 @@ async function apiRequest<T>(url: string, options: RequestInit = {}): Promise<T>
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok || data.success === false) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    throw new ApiError(
+      data.error || `Request failed (${res.status})`,
+      res.status,
+      data.code
+    );
   }
   return data;
 }
@@ -106,17 +138,57 @@ export const api = {
     error: string | null;
   }> => apiRequest('/api/system/db-status'),
 
-  // Auth & Users
+  // Auth, Staff Onboarding & Users
   getMe: async (): Promise<{ user: User }> => apiRequest('/api/auth/me'),
   login: async (payload: { userId?: string; email?: string }): Promise<{ user: User }> =>
     apiRequest('/api/auth/login', { method: 'POST', body: JSON.stringify(payload) }),
+  register: async (payload: {
+    name: string;
+    email: string;
+    password: string;
+    confirmPassword: string;
+  }): Promise<{ success: boolean; user: User; message: string }> =>
+    apiRequest('/api/auth/register', { method: 'POST', body: JSON.stringify(payload) }),
+  submitAccessRequest: async (payload: {
+    fullName: string;
+    email: string;
+    phone?: string;
+    department?: string;
+    requestedRole?: string;
+    notes?: string;
+  }): Promise<{ success: boolean; request: StaffAccessRequest; message: string }> =>
+    apiRequest('/api/auth/access-request', { method: 'POST', body: JSON.stringify(payload) }),
+  getAccessRequests: async (): Promise<{ requests: StaffAccessRequest[] }> =>
+    apiRequest('/api/auth/access-requests'),
+  resolveAccessRequest: async (
+    id: string,
+    action: 'approve' | 'decline',
+    note?: string
+  ): Promise<{ success: boolean; request: StaffAccessRequest; message: string }> =>
+    apiRequest(`/api/auth/access-requests/${id}/${action}`, {
+      method: 'POST',
+      body: JSON.stringify({ note }),
+    }),
   getUsers: async (): Promise<{ users: User[] }> => apiRequest('/api/users'),
   createUser: async (
-    payload: Partial<User> & { password?: string; sendInvite?: boolean }
-  ): Promise<{ user: User }> =>
+    payload: Partial<User> & {
+      password?: string;
+      sendInvite?: boolean;
+      inviteRedirectTo?: string;
+      accessRequestId?: string;
+    }
+  ): Promise<{ user: User; message?: string }> =>
     apiRequest('/api/users', { method: 'POST', body: JSON.stringify(payload) }),
   updateUser: async (id: string, payload: Partial<User>): Promise<{ user: User }> =>
     apiRequest(`/api/users/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
+  provisionStaffAuth: async (
+    id: string,
+    payload: { password?: string; sendInvite?: boolean; inviteRedirectTo?: string }
+  ): Promise<{ success: boolean; user: User; message: string }> =>
+    apiRequest(`/api/users/${id}/provision-auth`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   deleteUser: async (id: string): Promise<{ success: boolean; message: string }> =>
     apiRequest(`/api/users/${id}`, { method: 'DELETE' }),
 
@@ -193,8 +265,16 @@ export const api = {
     paymentMethod: string;
     paymentType?: string;
     referenceNote?: string;
-  }): Promise<{ payment: Payment; receipt: Receipt; transaction: Transaction }> =>
+    paymentDate?: string;
+    idempotencyKey?: string;
+    allowDuplicate?: boolean;
+  }): Promise<{ payment: Payment; receipt: Receipt | null; transaction: Transaction; cachedDuplicate?: boolean }> =>
     apiRequest('/api/payments', { method: 'POST', body: JSON.stringify(payload) }),
+  generateReceipt: async (payload: {
+    paymentId: string;
+    notes?: string;
+  }): Promise<{ receipt: Receipt; payment: Payment }> =>
+    apiRequest('/api/receipts/generate', { method: 'POST', body: JSON.stringify(payload) }),
 
   getReceipts: async (includeArchived?: boolean): Promise<{ receipts: Receipt[] }> =>
     apiRequest(`/api/receipts${includeArchived ? '?includeArchived=true' : ''}`),
