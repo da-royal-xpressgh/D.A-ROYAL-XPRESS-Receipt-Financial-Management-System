@@ -1,8 +1,11 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
+import {fileURLToPath} from 'url';
 import {defineConfig, type Plugin} from 'vite';
 import {VitePWA, type ManifestOptions} from 'vite-plugin-pwa';
+
+const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 const pwaManifest: Partial<ManifestOptions> = {
           id: '/',
@@ -258,7 +261,7 @@ export default defineConfig(() => {
     ],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': ROOT_DIR,
       },
     },
     server: {
@@ -266,7 +269,19 @@ export default defineConfig(() => {
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
-      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      watch:
+        process.env.DISABLE_HMR === 'true'
+          ? null
+          : {
+              ignored: [
+                '**/data/**',
+                '**/downloads/**',
+                '**/dist/**',
+                '**/dist-desktop/**',
+                '**/android/**',
+                '**/public/downloads/**',
+              ],
+            },
     },
     build: {
       sourcemap: false,

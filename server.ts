@@ -187,6 +187,10 @@ async function startServer() {
   // ============================================================================
   // 0. PUBLIC CONFIG & LIVE DATABASE HEALTH ENDPOINTS (NO SECRETS EXPOSED)
   // ============================================================================
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true, status: 'up' });
+  });
+
   app.get('/api/config/public', async (_req: Request, res: Response) => {
     try {
       const repo = await getRepository();
@@ -2015,19 +2019,35 @@ async function startServer() {
 
   const isProduction = process.env.NODE_ENV === 'production';
   const distPath = path.resolve(__dirname, 'dist');
+  let viteServerInstance: Awaited<ReturnType<typeof import('vite')['createServer']>> | null = null;
 
   if (!isProduction || !fs.existsSync(distPath)) {
     console.log('Mounting Vite dev server middleware on Express...');
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
-        ws: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
-      },
-      appType: 'spa',
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
+    const viteReadyPromise = (async () => {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: !hmrDisabled,
+          ws: hmrDisabled ? false : ({ server: httpServer } as any),
+        },
+        appType: 'spa',
+      });
+      viteServerInstance = vite;
+      console.log('Vite dev middleware ready.');
+      return vite;
+    })();
+
+    viteReadyPromise.catch((err) => {
+      console.error('Failed to initialize Vite dev middleware:', err);
     });
-    app.use(vite.middlewares);
+
+    app.use((req: Request, res: Response, next) => {
+      viteReadyPromise
+        .then((vite) => vite.middlewares(req, res, next))
+        .catch((err) => next(err));
+    });
   } else {
     console.log('Serving production static build from dist...');
     app.use(
@@ -2046,6 +2066,40 @@ async function startServer() {
       res.sendFile(path.resolve(distPath, 'index.html'));
     });
   }
+
+  let shuttingDown = false;
+  const shutdownGracefully = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[Server] Received ${signal}, shutting down cleanly...`);
+    try {
+      if (viteServerInstance) {
+        await viteServerInstance.close();
+      }
+    } catch {
+      // Ignore Vite close errors during shutdown
+    }
+    try {
+      const pool = getPgPool();
+      if (pool) {
+        await pool.end().catch(() => undefined);
+      }
+    } catch {
+      // Ignore pool close errors during shutdown
+    }
+    httpServer.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 2500).unref();
+  };
+
+  process.once('SIGTERM', () => void shutdownGracefully('SIGTERM'));
+  process.once('SIGINT', () => void shutdownGracefully('SIGINT'));
+
+  httpServer.on('error', (err: NodeJS.ErrnoException) => {
+    console.error(`[Server] HTTP server error on port ${PORT}:`, err.message || err);
+    process.exit(1);
+  });
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`D.A ROYAL XPRESS server running on port ${PORT}`);

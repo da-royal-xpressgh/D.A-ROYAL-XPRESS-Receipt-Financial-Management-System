@@ -26,6 +26,7 @@ import {
   getCompanyKnowledgeResponse,
   OFFICIAL_KNOWLEDGE_PROFILE,
 } from '../knowledge/companyKnowledge';
+import { MarkdownMessageRenderer } from './MarkdownMessageRenderer';
 
 interface ChatMessage {
   id: string;
@@ -33,6 +34,7 @@ interface ChatMessage {
   content: string;
   timestamp: string;
   model?: string;
+  isStreaming?: boolean;
 }
 
 const INITIAL_WELCOME_MESSAGE: ChatMessage = {
@@ -362,26 +364,16 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                 </div>
               )}
 
-              <div className="whitespace-pre-wrap space-y-1.5">
-                {msg.content.split('\n\n').map((paragraph, pIdx) => (
-                  <p key={pIdx}>
-                    {paragraph.split('\n').map((line, lIdx) => {
-                      if (line.startsWith('- ') || line.startsWith('* ') || line.startsWith('• ')) {
-                        return (
-                          <span key={lIdx} className="block pl-3 relative before:content-['•'] before:absolute before:left-0 before:text-amber-400">
-                            {line.substring(2)}
-                          </span>
-                        );
-                      }
-                      return (
-                        <span key={lIdx} className="block">
-                          {line}
-                        </span>
-                      );
-                    })}
-                  </p>
-                ))}
-              </div>
+              {msg.role === 'assistant' ? (
+                <MarkdownMessageRenderer
+                  content={msg.content}
+                  isStreaming={Boolean(msg.isStreaming)}
+                />
+              ) : (
+                <div className="whitespace-pre-wrap text-xs sm:text-sm leading-relaxed">
+                  {msg.content}
+                </div>
+              )}
             </div>
 
             <span className="text-[10px] text-slate-500 mt-1 px-1">
